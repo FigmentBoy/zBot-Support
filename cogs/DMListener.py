@@ -148,6 +148,13 @@ class DMListener(Cog):
                                  {"product_key": data["key"], "email": data["email"], "datetime": {"$exists": False } } ] 
                     }, {"$set": {"hwid": None, "datetime": datetime.now()}}):
                     
+                    await self.db.logs.insert_one({
+                        "timestamp": datetime.now(),
+                        "product_key": data["key"],
+                        "email": data["email"],
+                        "note": f"Key unlocked by user"
+                    })
+                    
                     await channel.send(embed=Embed("Key Reset Successfully", "Your key was successfully reset!", colour=0x00FF00))
                     
                     c = await self.bot.fetch_channel(self.bot.channel)
