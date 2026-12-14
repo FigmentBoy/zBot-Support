@@ -69,9 +69,10 @@ def email_input():
 def key_input(label):
     return discord.ui.TextInput(
         label=label,
-        placeholder="XXXXXXXX-XXXX-4XXX-XXXX-XXXXXXXXXXXX",
-        min_length=36,
-        max_length=36,
+        placeholder="XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX",
+        # Discord enforces lengths on the raw text, so pasted keys with stray
+        # whitespace would be rejected; the format is checked after stripping.
+        max_length=100,
     )
 
 
