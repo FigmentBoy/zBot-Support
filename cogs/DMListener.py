@@ -117,7 +117,7 @@ class DMListener(Cog):
         self.bot = bot
         self.db = bot.db
 
-    async def ask(self, channel, author, name, question, converter, process, n=3):
+    async def ask(self, channel, author, name, question, converter, process, step, steps, n=3):
         error = ""
 
         def check_msg(msg):
@@ -134,7 +134,10 @@ class DMListener(Cog):
                 (error + "\n" if error else "") + "\n" + question,
                 colour=0x00FF00,
             )
-            embed.set_footer(text=f"Type cancel to end the {process} process | {i+1}/{n}")
+            footer = f"Type cancel to end the {process} process | Step {step}/{steps}"
+            if i:
+                footer += f" | {n - i} attempt(s) left"
+            embed.set_footer(text=footer)
             await channel.send(embed=embed)
 
             try:
@@ -157,8 +160,8 @@ class DMListener(Cog):
 
     async def ask_all(self, channel, author, questions, process):
         data = {}
-        for name, (question, converter) in questions.items():
-            answer = await self.ask(channel, author, name, question, converter, process)
+        for step, (name, (question, converter)) in enumerate(questions.items(), start=1):
+            answer = await self.ask(channel, author, name, question, converter, process, step, len(questions))
             if answer is None:
                 return None
             data[name] = answer
