@@ -4,6 +4,7 @@ A DM-based support bot for zBot. Users DM the bot and pick from a menu:
 - 🔑 **Key reset**: clears the HWID on a key (once per week) after verifying the purchase email.
 - 📧 **Key recovery**: emails every key registered to an address to that address (via Gmail).
 - 💸 **Refund request**: sends the request to the owner by DM, with **Processed** / **Not Processed** buttons. The user gets a DM with the outcome.
+- 💬 **Something else**: forwards the user's message to the owner by DM, with a **Reply** button that DMs the user back through the bot.
 
 The bot uses no privileged intents.
 

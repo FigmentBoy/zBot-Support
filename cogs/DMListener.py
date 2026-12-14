@@ -18,7 +18,10 @@ key_regex = r'^[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{1
 RECOVERY_COOLDOWN = timedelta(minutes=15)
 ANSWER_TIMEOUT = 300  # seconds to wait for each answer
 
-MENU_EMOJIS = ["🔑", "📧", "💸", "❌"]
+MENU_EMOJIS = ["🔑", "📧", "💸", "💬", "❌"]
+
+CONTACT_COOLDOWN = timedelta(minutes=10)
+contact_cooldowns = {}
 
 user_states = {}
 recovery_cooldowns = {}
@@ -112,6 +115,54 @@ class RefundButton(discord.ui.DynamicItem[discord.ui.Button], template=r"refund:
             await interaction.response.send_modal(RefundDenyModal(self.refund_id))
 
 
+class ReplyModal(discord.ui.Modal, title="Reply to user"):
+    reply = discord.ui.TextInput(label="Reply", style=discord.TextStyle.paragraph, max_length=2000)
+
+    def __init__(self, user_id):
+        super().__init__()
+        self.user_id = user_id
+
+    async def on_submit(self, interaction):
+        embed = Embed("Reply Received", self.reply.value, colour=0x00FF00, timestamp=True)
+        embed.set_footer(text="You can DM me again for more help")
+
+        try:
+            user = await interaction.client.fetch_user(self.user_id)
+            await user.send(embed=embed)
+        except (discord.NotFound, discord.Forbidden):
+            return await interaction.response.send_message("Could not DM that user.", ephemeral=True)
+
+        # Keep the button so the owner can send follow-ups; record the reply on the message.
+        original = interaction.message.embeds[0]
+        if len(original.fields) >= 25:
+            return await interaction.response.send_message("Reply sent.", ephemeral=True)
+        replies = sum(1 for f in original.fields if f.name.startswith("Reply"))
+        original.add_field(name=f"Reply {replies + 1}", value=self.reply.value[:1024], inline=False)
+        await interaction.response.edit_message(embed=original)
+
+
+class ReplyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"contact:reply:(?P<user>[0-9]+)"):
+    def __init__(self, user_id):
+        super().__init__(
+            discord.ui.Button(
+                label="Reply",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"contact:reply:{user_id}",
+            )
+        )
+        self.user_id = user_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["user"]))
+
+    async def callback(self, interaction):
+        if interaction.user.id != interaction.client.owner_id:
+            return await interaction.response.send_message("Only the owner can reply.", ephemeral=True)
+
+        await interaction.response.send_modal(ReplyModal(self.user_id))
+
+
 class DMListener(Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -198,6 +249,8 @@ class DMListener(Cog):
                 await self.key_recovery(channel, author)
             elif payload.emoji.name == "💸":
                 await self.refund_request(channel, author)
+            elif payload.emoji.name == "💬":
+                await self.contact_owner(channel, author)
         finally:
             user_states.pop(payload.channel_id, None)
 
@@ -341,6 +394,42 @@ class DMListener(Cog):
             colour=0x00FF00,
         ))
 
+    async def contact_owner(self, channel, author):
+        last = contact_cooldowns.get(author.id)
+        if last and datetime.now() - last < CONTACT_COOLDOWN:
+            minutes = int((CONTACT_COOLDOWN - (datetime.now() - last)).total_seconds() // 60) + 1
+            return await channel.send(embed=ErrorEmbed("Slow Down", f"You can send another message in {minutes} minute(s)."))
+
+        data = await self.ask_all(channel, author, {
+            "message": (
+                "What do you need help with? Describe it in a single message.",
+                lambda x: 0 < len(x) <= 2000,
+            ),
+        }, "message")
+        if data is None:
+            return
+
+        embed = Embed("Support Message", data["message"], colour=0x1E90FF, timestamp=True)
+        embed.add_field("User", f"{author.mention} ({author} | {author.id})", False)
+        user_footer(embed, author)
+
+        view = discord.ui.View(timeout=None)
+        view.add_item(ReplyButton(author.id))
+
+        try:
+            owner = await self.bot.fetch_user(self.bot.owner_id)
+            await owner.send(embed=embed, view=view)
+        except discord.HTTPException as e:
+            print(f"Could not DM owner a support message: {e}")
+            return await channel.send(embed=ErrorEmbed("Message Failed", "Your message could not be sent. Please try again later."))
+
+        contact_cooldowns[author.id] = datetime.now()
+        await channel.send(embed=Embed(
+            "Message Sent",
+            "Your message has been sent. You will receive a DM here when you get a reply.",
+            colour=0x00FF00,
+        ))
+
     @Cog.listener()
     async def on_message(self, message):
         if message.author.bot or not isinstance(message.channel, discord.DMChannel):
@@ -353,7 +442,8 @@ class DMListener(Cog):
             "Support Menu",
             "🔑 Reset a key (purchased through the website)\n"
             "📧 Recover your key(s) by email\n"
-            "💸 Request a refund\n\n"
+            "💸 Request a refund\n"
+            "💬 Something else\n\n"
             "❌ Cancel this request",
         )
         msg = await message.channel.send(embed=embed)
@@ -369,5 +459,5 @@ class DMListener(Cog):
 
 
 async def setup(bot):
-    bot.add_dynamic_items(RefundButton)
+    bot.add_dynamic_items(RefundButton, ReplyButton)
     await bot.add_cog(DMListener(bot))
