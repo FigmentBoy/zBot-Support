@@ -73,22 +73,27 @@ async def update_message(interaction, **kwargs):
         await interaction.response.edit_message(**kwargs)
 
 
-def email_input():
-    return discord.ui.TextInput(
-        label="Purchase email (case-sensitive)",
+def add_input(modal, text, text_input):
+    """Add a text input to a modal under a label (Discord's current modal layout,
+    replacing the deprecated text-input-in-an-action-row layout)."""
+    modal.add_item(discord.ui.Label(text=text, component=text_input))
+    return text_input
+
+
+def email_input(modal):
+    return add_input(modal, "Purchase email (case-sensitive)", discord.ui.TextInput(
         placeholder="you@example.com",
         max_length=254,
-    )
+    ))
 
 
-def key_input(label):
-    return discord.ui.TextInput(
-        label=label,
+def key_input(modal, label):
+    return add_input(modal, label, discord.ui.TextInput(
         placeholder="XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX",
         # Discord enforces lengths on the raw text, so pasted keys with stray
         # whitespace would be rejected; the format is checked after stripping.
         max_length=100,
-    )
+    ))
 
 
 def validate(email=None, key=None):
@@ -107,10 +112,8 @@ class KeyResetModal(discord.ui.Modal, title="Reset a key"):
     def __init__(self, cog):
         super().__init__()
         self.cog = cog
-        self.email = email_input()
-        self.key = key_input("Key to reset")
-        self.add_item(self.email)
-        self.add_item(self.key)
+        self.email = email_input(self)
+        self.key = key_input(self, "Key to reset")
 
     async def on_submit(self, interaction):
         email, key = self.email.value.strip(), self.key.value.strip()
@@ -123,8 +126,7 @@ class KeyRecoveryModal(discord.ui.Modal, title="Recover your keys"):
     def __init__(self, cog):
         super().__init__()
         self.cog = cog
-        self.email = email_input()
-        self.add_item(self.email)
+        self.email = email_input(self)
 
     async def on_submit(self, interaction):
         email = self.email.value.strip()
@@ -137,16 +139,12 @@ class RefundModal(discord.ui.Modal, title="Request a refund"):
     def __init__(self, cog):
         super().__init__()
         self.cog = cog
-        self.email = email_input()
-        self.key = key_input("Key to refund")
-        self.reason = discord.ui.TextInput(
-            label="Why are you requesting a refund?",
+        self.email = email_input(self)
+        self.key = key_input(self, "Key to refund")
+        self.reason = add_input(self, "Why are you requesting a refund?", discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
             max_length=1000,
-        )
-        self.add_item(self.email)
-        self.add_item(self.key)
-        self.add_item(self.reason)
+        ))
 
     async def on_submit(self, interaction):
         email, key = self.email.value.strip(), self.key.value.strip()
@@ -159,12 +157,10 @@ class ContactModal(discord.ui.Modal, title="Something else"):
     def __init__(self, cog):
         super().__init__()
         self.cog = cog
-        self.message = discord.ui.TextInput(
-            label="What do you need help with?",
+        self.message = add_input(self, "What do you need help with?", discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
             max_length=2000,
-        )
-        self.add_item(self.message)
+        ))
 
     async def on_submit(self, interaction):
         await self.cog.contact_owner(interaction, self.message.value.strip())
@@ -248,11 +244,12 @@ async def resolve_refund(interaction, refund_id, processed, note=None):
 
 
 class RefundDenyModal(discord.ui.Modal, title="Refund not processed"):
-    note = discord.ui.TextInput(label="Reason (sent to the user)", style=discord.TextStyle.paragraph, required=False, max_length=1000)
-
     def __init__(self, refund_id):
         super().__init__()
         self.refund_id = refund_id
+        self.note = add_input(self, "Reason (sent to the user)", discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, required=False, max_length=1000,
+        ))
 
     async def on_submit(self, interaction):
         await resolve_refund(interaction, self.refund_id, False, self.note.value or None)
@@ -424,12 +421,13 @@ async def user_reply(interaction, conv, content):
 
 
 class ConversationReplyModal(discord.ui.Modal, title="Reply"):
-    reply = discord.ui.TextInput(label="Your reply", style=discord.TextStyle.paragraph, max_length=2000)
-
     def __init__(self, conv_id, from_owner):
         super().__init__()
         self.conv_id = conv_id
         self.from_owner = from_owner
+        self.reply = add_input(self, "Your reply", discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, max_length=2000,
+        ))
 
     async def on_submit(self, interaction):
         # Acknowledge first: the work below (DB, fetching users, DMs) can take longer than 3 seconds.
