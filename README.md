@@ -1,12 +1,12 @@
 # SupportBot
-A DM-based support bot for zBot. Users DM the bot and pick from a menu:
+A support bot for zBot. Users open the menu by DMing the bot or with `/support` (in the server or in DMs; only the user sees it), then pick a button and fill in a form:
 
 - 🔑 **Key reset**: clears the HWID on a key (once per week) after verifying the purchase email.
 - 📧 **Key recovery**: emails every key registered to an address to that address (via Gmail).
 - 💸 **Refund request**: sends the request to the owner by DM, with **Processed** / **Not Processed** buttons. The user gets a DM with the outcome.
-- 💬 **Something else**: forwards the user's message to the owner by DM, with a **Reply** button that DMs the user back through the bot.
+- 💬 **Something else**: starts a conversation with the owner. Every message is DMed to the other side with **Reply** and **Close** buttons, so the user and owner can go back and forth until either closes it. Conversations are stored in the `conversations` collection.
 
-The bot uses no privileged intents.
+The bot uses no privileged intents. Invite it with the `bot` and `applications.commands` scopes so `/support` is available.
 
 Heavily inspired by and based upon [ModMail](https://github.com/chamburr/modmail/)
 

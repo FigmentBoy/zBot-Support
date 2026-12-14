@@ -41,6 +41,10 @@ class SupportBot(commands.Bot):
             else:
                 print(f"Module {module} loaded successfully")
 
+        # Register slash commands (/support) with Discord.
+        synced = await self.tree.sync()
+        print(f"Synced {len(synced)} slash command(s)")
+
     async def on_ready(self):
         print(f"Logged in as {self.user.name}!")
 

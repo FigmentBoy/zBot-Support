@@ -8,6 +8,7 @@ from email.message import EmailMessage
 
 import discord
 from bson import ObjectId
+from discord import app_commands
 from discord.ext.commands import Cog
 
 from classes.embed import Embed, ErrorEmbed
@@ -16,15 +17,12 @@ email_regex = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
 key_regex = r'^[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}$'
 
 RECOVERY_COOLDOWN = timedelta(minutes=15)
-ANSWER_TIMEOUT = 300  # seconds to wait for each answer
-
-MENU_EMOJIS = ["🔑", "📧", "💸", "💬", "❌"]
-
 CONTACT_COOLDOWN = timedelta(minutes=10)
-contact_cooldowns = {}
+MENU_COOLDOWN = timedelta(minutes=1)
 
-user_states = {}
 recovery_cooldowns = {}
+contact_cooldowns = {}
+menu_cooldowns = {}
 
 
 def send_email(user, password, to, subject, body):
@@ -42,6 +40,158 @@ def send_email(user, password, to, subject, body):
 def user_footer(embed, user):
     embed.set_footer(f"{user} | {user.id}", user.display_avatar.url)
     return embed
+
+
+def cooldown_left(cooldowns, user_id, cooldown):
+    """Minutes left on a cooldown, or 0 if the user may proceed."""
+    last = cooldowns.get(user_id)
+    if last and datetime.now() - last < cooldown:
+        return int((cooldown - (datetime.now() - last)).total_seconds() // 60) + 1
+    return 0
+
+
+async def respond(interaction, embed):
+    """Reply privately, whether or not the interaction was already deferred."""
+    if interaction.response.is_done():
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    else:
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+def email_input():
+    return discord.ui.TextInput(
+        label="Purchase email (case-sensitive)",
+        placeholder="you@example.com",
+        max_length=254,
+    )
+
+
+def key_input(label):
+    return discord.ui.TextInput(
+        label=label,
+        placeholder="XXXXXXXX-XXXX-4XXX-XXXX-XXXXXXXXXXXX",
+        min_length=36,
+        max_length=36,
+    )
+
+
+def validate(email=None, key=None):
+    """Returns an error embed for the first invalid field, or None."""
+    if email is not None and not re.fullmatch(email_regex, email):
+        return ErrorEmbed("Invalid Email", f"`{email}` is not a valid email address.")
+    if key is not None and not re.fullmatch(key_regex, key, re.IGNORECASE):
+        return ErrorEmbed("Invalid Key", f"`{key}` is not a valid key.")
+    return None
+
+
+# ---------------------------------------------------------------- user forms
+
+
+class KeyResetModal(discord.ui.Modal, title="Reset a key"):
+    def __init__(self, cog):
+        super().__init__()
+        self.cog = cog
+        self.email = email_input()
+        self.key = key_input("Key to reset")
+        self.add_item(self.email)
+        self.add_item(self.key)
+
+    async def on_submit(self, interaction):
+        email, key = self.email.value.strip(), self.key.value.strip()
+        if error := validate(email, key):
+            return await respond(interaction, error)
+        await self.cog.key_reset(interaction, email, key)
+
+
+class KeyRecoveryModal(discord.ui.Modal, title="Recover your keys"):
+    def __init__(self, cog):
+        super().__init__()
+        self.cog = cog
+        self.email = email_input()
+        self.add_item(self.email)
+
+    async def on_submit(self, interaction):
+        email = self.email.value.strip()
+        if error := validate(email):
+            return await respond(interaction, error)
+        await self.cog.key_recovery(interaction, email)
+
+
+class RefundModal(discord.ui.Modal, title="Request a refund"):
+    def __init__(self, cog):
+        super().__init__()
+        self.cog = cog
+        self.email = email_input()
+        self.key = key_input("Key to refund")
+        self.reason = discord.ui.TextInput(
+            label="Why are you requesting a refund?",
+            style=discord.TextStyle.paragraph,
+            max_length=1000,
+        )
+        self.add_item(self.email)
+        self.add_item(self.key)
+        self.add_item(self.reason)
+
+    async def on_submit(self, interaction):
+        email, key = self.email.value.strip(), self.key.value.strip()
+        if error := validate(email, key):
+            return await respond(interaction, error)
+        await self.cog.refund_request(interaction, email, key, self.reason.value.strip())
+
+
+class ContactModal(discord.ui.Modal, title="Something else"):
+    def __init__(self, cog):
+        super().__init__()
+        self.cog = cog
+        self.message = discord.ui.TextInput(
+            label="What do you need help with?",
+            style=discord.TextStyle.paragraph,
+            max_length=2000,
+        )
+        self.add_item(self.message)
+
+    async def on_submit(self, interaction):
+        await self.cog.contact_owner(interaction, self.message.value.strip())
+
+
+class SupportMenu(discord.ui.View):
+    """Persistent menu: the fixed custom_ids keep the buttons working after restarts."""
+
+    def __init__(self, cog):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Reset a key", emoji="🔑", style=discord.ButtonStyle.primary, custom_id="menu:reset")
+    async def reset(self, interaction, button):
+        await interaction.response.send_modal(KeyResetModal(self.cog))
+
+    @discord.ui.button(label="Recover keys", emoji="📧", style=discord.ButtonStyle.primary, custom_id="menu:recover")
+    async def recover(self, interaction, button):
+        if minutes := cooldown_left(recovery_cooldowns, interaction.user.id, RECOVERY_COOLDOWN):
+            return await respond(interaction, ErrorEmbed("Slow Down", f"You can request another recovery email in {minutes} minute(s)."))
+        await interaction.response.send_modal(KeyRecoveryModal(self.cog))
+
+    @discord.ui.button(label="Request a refund", emoji="💸", style=discord.ButtonStyle.secondary, custom_id="menu:refund")
+    async def refund(self, interaction, button):
+        await interaction.response.send_modal(RefundModal(self.cog))
+
+    @discord.ui.button(label="Something else", emoji="💬", style=discord.ButtonStyle.secondary, custom_id="menu:contact")
+    async def contact(self, interaction, button):
+        # The cooldown only applies to starting a new conversation; it's checked on submit.
+        await interaction.response.send_modal(ContactModal(self.cog))
+
+
+def menu_embed():
+    return Embed(
+        "Support Menu",
+        "🔑 **Reset a key** that was purchased through the website\n"
+        "📧 **Recover keys** by having them emailed to you\n"
+        "💸 **Request a refund**\n"
+        "💬 **Something else**: send a message to the developer",
+    )
+
+
+# --------------------------------------------------------------- owner tools
 
 
 async def resolve_refund(interaction, refund_id, processed, note=None):
@@ -115,108 +265,136 @@ class RefundButton(discord.ui.DynamicItem[discord.ui.Button], template=r"refund:
             await interaction.response.send_modal(RefundDenyModal(self.refund_id))
 
 
-class ReplyModal(discord.ui.Modal, title="Reply to user"):
-    reply = discord.ui.TextInput(label="Reply", style=discord.TextStyle.paragraph, max_length=2000)
+# ------------------------------------------------------------- conversations
+# "Something else" opens a conversation between the user and the owner. Every
+# message is DMed to the other side with Reply / Close buttons, so it can go
+# back and forth any number of times. History is kept in db.conversations.
 
-    def __init__(self, user_id):
+
+def conversation_view(conv_id):
+    view = discord.ui.View(timeout=None)
+    view.add_item(ConversationButton("reply", conv_id))
+    view.add_item(ConversationButton("close", conv_id))
+    return view
+
+
+def conversation_embed(title, content, conv_id, sender, colour, show_user=False):
+    embed = Embed(title, content, colour=colour, timestamp=True)
+    if show_user:
+        embed.add_field("User", f"{sender.mention} ({sender} | {sender.id})", False)
+    embed.set_footer(f"{sender} | Conversation {conv_id}", sender.display_avatar.url)
+    return embed
+
+
+async def mark_message(interaction, name, value, colour=None):
+    """Record what happened on the message whose button was pressed and remove its buttons."""
+    embed = interaction.message.embeds[0]
+    if colour is not None:
+        embed.colour = colour
+    if len(embed.fields) < 25:
+        embed.add_field(name=name, value=value[:1024], inline=False)
+    await interaction.response.edit_message(embed=embed, view=None)
+
+
+async def post_to_conversation(client, conv, sender, content, from_owner):
+    """Append a message to a conversation and DM it to the other side."""
+    conv_id = str(conv["_id"])
+    await client.db.conversations.update_one(
+        {"_id": conv["_id"]},
+        {"$push": {"messages": {"from": "owner" if from_owner else "user", "content": content, "at": datetime.now()}}},
+    )
+
+    if from_owner:
+        recipient = await client.fetch_user(conv["user"])
+        embed = conversation_embed("Reply From Support", content, conv_id, sender, 0x00FF00)
+    else:
+        recipient = await client.fetch_user(client.owner_id)
+        embed = conversation_embed("New Reply", content, conv_id, sender, 0x1E90FF, show_user=True)
+
+    await recipient.send(embed=embed, view=conversation_view(conv_id))
+
+
+class ConversationReplyModal(discord.ui.Modal, title="Reply"):
+    reply = discord.ui.TextInput(label="Your reply", style=discord.TextStyle.paragraph, max_length=2000)
+
+    def __init__(self, conv_id, from_owner):
         super().__init__()
-        self.user_id = user_id
+        self.conv_id = conv_id
+        self.from_owner = from_owner
 
     async def on_submit(self, interaction):
-        embed = Embed("Reply Received", self.reply.value, colour=0x00FF00, timestamp=True)
-        embed.set_footer(text="You can DM me again for more help")
+        conv = await interaction.client.db.conversations.find_one({"_id": ObjectId(self.conv_id)})
+        if not conv or conv["status"] != "open":
+            return await interaction.response.send_message("This conversation has been closed.", ephemeral=True)
 
+        content = self.reply.value.strip()
         try:
-            user = await interaction.client.fetch_user(self.user_id)
-            await user.send(embed=embed)
-        except (discord.NotFound, discord.Forbidden):
-            return await interaction.response.send_message("Could not DM that user.", ephemeral=True)
+            await post_to_conversation(interaction.client, conv, interaction.user, content, self.from_owner)
+        except discord.HTTPException as e:
+            print(f"Could not deliver reply in conversation {self.conv_id}: {e}")
+            return await interaction.response.send_message("Your reply could not be delivered. Please try again later.", ephemeral=True)
 
-        # Keep the button so the owner can send follow-ups; record the reply on the message.
-        original = interaction.message.embeds[0]
-        if len(original.fields) >= 25:
-            return await interaction.response.send_message("Reply sent.", ephemeral=True)
-        replies = sum(1 for f in original.fields if f.name.startswith("Reply"))
-        original.add_field(name=f"Reply {replies + 1}", value=self.reply.value[:1024], inline=False)
-        await interaction.response.edit_message(embed=original)
+        await mark_message(interaction, "Your reply", content)
 
 
-class ReplyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"contact:reply:(?P<user>[0-9]+)"):
-    def __init__(self, user_id):
+class ConversationButton(discord.ui.DynamicItem[discord.ui.Button], template=r"conv:(?P<action>reply|close):(?P<id>[0-9a-f]{24})"):
+    def __init__(self, action, conv_id):
         super().__init__(
             discord.ui.Button(
-                label="Reply",
-                style=discord.ButtonStyle.primary,
-                custom_id=f"contact:reply:{user_id}",
+                label="Reply" if action == "reply" else "Close",
+                emoji="💬" if action == "reply" else "🔒",
+                style=discord.ButtonStyle.primary if action == "reply" else discord.ButtonStyle.secondary,
+                custom_id=f"conv:{action}:{conv_id}",
             )
         )
-        self.user_id = user_id
+        self.action = action
+        self.conv_id = conv_id
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match):
-        return cls(int(match["user"]))
+        return cls(match["action"], match["id"])
 
     async def callback(self, interaction):
-        if interaction.user.id != interaction.client.owner_id:
-            return await interaction.response.send_message("Only the owner can reply.", ephemeral=True)
+        client = interaction.client
+        conv = await client.db.conversations.find_one({"_id": ObjectId(self.conv_id)})
+        if not conv:
+            return await interaction.response.send_message("This conversation no longer exists.", ephemeral=True)
 
-        await interaction.response.send_modal(ReplyModal(self.user_id))
+        from_owner = interaction.user.id == client.owner_id
+        if not from_owner and interaction.user.id != conv["user"]:
+            return await interaction.response.send_message("This isn't your conversation.", ephemeral=True)
+
+        if conv["status"] != "open":
+            return await mark_message(interaction, "Closed", "This conversation has been closed.", 0xFF0000)
+
+        if self.action == "reply":
+            return await interaction.response.send_modal(ConversationReplyModal(self.conv_id, from_owner))
+
+        await client.db.conversations.update_one(
+            {"_id": conv["_id"]},
+            {"$set": {"status": "closed", "closed_at": datetime.now(), "closed_by": "owner" if from_owner else "user"}},
+        )
+
+        closer = "Support" if from_owner else f"{interaction.user} ({interaction.user.id})"
+        notice = ErrorEmbed("Conversation Closed", f"{closer} closed this conversation.", timestamp=True)
+        notice.set_footer(text=f"Conversation {self.conv_id}")
+        try:
+            other = await client.fetch_user(conv["user"] if from_owner else client.owner_id)
+            await other.send(embed=notice)
+        except discord.HTTPException:
+            pass
+
+        await mark_message(interaction, "Closed", "You closed this conversation.", 0xFF0000)
+
+
+# ----------------------------------------------------------------------- cog
 
 
 class DMListener(Cog):
     def __init__(self, bot):
         self.bot = bot
         self.db = bot.db
-
-    async def ask(self, channel, author, name, question, converter, process, step, steps, n=3):
-        error = ""
-
-        def check_msg(msg):
-            return (
-                isinstance(msg.channel, discord.DMChannel)
-                and msg.author.id == author.id
-                and msg.content
-                and msg.channel.id == channel.id
-            )
-
-        for i in range(n):
-            embed = Embed(
-                name,
-                (error + "\n" if error else "") + "\n" + question,
-                colour=0x00FF00,
-            )
-            footer = f"Type cancel to end the {process} process | Step {step}/{steps}"
-            if i:
-                footer += f" | {n - i} attempt(s) left"
-            embed.set_footer(text=footer)
-            await channel.send(embed=embed)
-
-            try:
-                msg = await self.bot.wait_for("message", check=check_msg, timeout=ANSWER_TIMEOUT)
-            except asyncio.TimeoutError:
-                await channel.send(embed=ErrorEmbed("Cancelled", f"You took too long to answer and the {process} process has been cancelled."))
-                return None
-
-            if msg.content.lower().strip() == "cancel":
-                await channel.send(embed=ErrorEmbed("Cancelled", f"You cancelled the {process} process."))
-                return None
-
-            content = msg.content.strip()
-            if converter(content):
-                return content
-            error = f"{content} is not a proper {name}"
-
-        await channel.send(embed=ErrorEmbed("Cancelled", f"You have exceeded maximum amount of wrong attempts and the {process} process has been cancelled."))
-        return None
-
-    async def ask_all(self, channel, author, questions, process):
-        data = {}
-        for step, (name, (question, converter)) in enumerate(questions.items(), start=1):
-            answer = await self.ask(channel, author, name, question, converter, process, step, len(questions))
-            if answer is None:
-                return None
-            data[name] = answer
-        return data
+        self.menu = SupportMenu(self)
 
     async def log(self, title, description, user):
         try:
@@ -225,84 +403,40 @@ class DMListener(Cog):
         except discord.HTTPException as e:
             print(f"Could not send log message: {e}")
 
-    @Cog.listener()
-    async def on_raw_reaction_add(self, payload):
-        if payload.user_id == self.bot.user.id or payload.member:
-            return
+    async def dm_owner(self, embed, view):
+        owner = await self.bot.fetch_user(self.bot.owner_id)
+        await owner.send(embed=embed, view=view)
 
-        if payload.emoji.name not in MENU_EMOJIS or payload.channel_id not in user_states:
-            return
-
-        state = user_states[payload.channel_id]
-        if payload.message_id != state["menu_id"] or state["busy"]:
-            return
-        state["busy"] = True
-
-        try:
-            channel = await self.bot.fetch_channel(payload.channel_id)
-            await channel.get_partial_message(payload.message_id).delete()
-
-            author = state["message"].author
-            if payload.emoji.name == "🔑":
-                await self.key_reset(channel, author)
-            elif payload.emoji.name == "📧":
-                await self.key_recovery(channel, author)
-            elif payload.emoji.name == "💸":
-                await self.refund_request(channel, author)
-            elif payload.emoji.name == "💬":
-                await self.contact_owner(channel, author)
-        finally:
-            user_states.pop(payload.channel_id, None)
-
-    async def key_reset(self, channel, author):
-        data = await self.ask_all(channel, author, {
-            "email": (
-                "Type in the email (case-sensitive) that you purchased zBot with",
-                lambda x: re.fullmatch(email_regex, x),
-            ),
-            "key": (
-                "Enter the key you want to reset",
-                lambda x: re.fullmatch(key_regex, x, re.IGNORECASE),
-            ),
-        }, "key reset")
-        if data is None:
-            return
+    async def key_reset(self, interaction, email, key):
+        author = interaction.user
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
         if await self.db.keys.find_one_and_update(
             {
-                "$or": [{"product_key": data["key"], "email": data["email"], "datetime": {"$lte": datetime.now() - timedelta(weeks=1)}},
-                        {"product_key": data["key"], "email": data["email"], "datetime": {"$exists": False}}]
+                "$or": [{"product_key": key, "email": email, "datetime": {"$lte": datetime.now() - timedelta(weeks=1)}},
+                        {"product_key": key, "email": email, "datetime": {"$exists": False}}]
             }, {"$set": {"hwid": None, "datetime": datetime.now()}}):
 
             await self.db.logs.insert_one({
                 "timestamp": datetime.now(),
-                "product_key": data["key"],
-                "email": data["email"],
+                "product_key": key,
+                "email": email,
                 "note": "Key unlocked by user"
             })
 
-            await channel.send(embed=Embed("Key Reset Successfully", "Your key was successfully reset!", colour=0x00FF00))
-            await self.log("Key Reset", data["key"], author)
+            await respond(interaction, Embed("Key Reset Successfully", "Your key was successfully reset!", colour=0x00FF00))
+            await self.log("Key Reset", key, author)
         else:
-            await channel.send(embed=Embed("Key Reset Unsuccessful", "Key information incorrect!\nRemember that you can only reset a key once a week!", colour=0xFF0000))
+            await respond(interaction, ErrorEmbed("Key Reset Unsuccessful", "Key information incorrect!\nRemember that you can only reset a key once a week!"))
 
-    async def key_recovery(self, channel, author):
-        last = recovery_cooldowns.get(author.id)
-        if last and datetime.now() - last < RECOVERY_COOLDOWN:
-            minutes = int((RECOVERY_COOLDOWN - (datetime.now() - last)).total_seconds() // 60) + 1
-            return await channel.send(embed=ErrorEmbed("Slow Down", f"You can request another recovery email in {minutes} minute(s)."))
-
-        data = await self.ask_all(channel, author, {
-            "email": (
-                "Type in the email (case-sensitive) that you purchased zBot with",
-                lambda x: re.fullmatch(email_regex, x),
-            ),
-        }, "key recovery")
-        if data is None:
-            return
+    async def key_recovery(self, interaction, email):
+        author = interaction.user
+        if minutes := cooldown_left(recovery_cooldowns, author.id, RECOVERY_COOLDOWN):
+            return await respond(interaction, ErrorEmbed("Slow Down", f"You can request another recovery email in {minutes} minute(s)."))
 
         recovery_cooldowns[author.id] = datetime.now()
-        email = data["email"]
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
         keys = [doc["product_key"] async for doc in self.db.keys.find({"email": email}, {"product_key": 1}) if doc.get("product_key")]
 
         if keys:
@@ -320,7 +454,7 @@ class DMListener(Cog):
             except (smtplib.SMTPException, OSError) as e:
                 print(f"Failed to send recovery email: {e}")
                 recovery_cooldowns.pop(author.id, None)
-                return await channel.send(embed=ErrorEmbed("Email Failed", "The recovery email could not be sent. Please try again later."))
+                return await respond(interaction, ErrorEmbed("Email Failed", "The recovery email could not be sent. Please try again later."))
 
             await self.db.logs.insert_one({
                 "timestamp": datetime.now(),
@@ -330,49 +464,35 @@ class DMListener(Cog):
             await self.log("Key Recovery", f"Recovery email sent for {len(keys)} key(s)", author)
 
         # Same response either way so the bot can't be used to check which emails have keys.
-        await channel.send(embed=Embed(
+        await respond(interaction, Embed(
             "Recovery Requested",
             "If that email has any zBot keys, a recovery email has been sent to it. Remember to check your spam folder!",
             colour=0x00FF00,
         ))
 
-    async def refund_request(self, channel, author):
-        data = await self.ask_all(channel, author, {
-            "email": (
-                "Type in the email (case-sensitive) that you purchased zBot with",
-                lambda x: re.fullmatch(email_regex, x),
-            ),
-            "key": (
-                "Enter the key you want refunded",
-                lambda x: re.fullmatch(key_regex, x, re.IGNORECASE),
-            ),
-            "reason": (
-                "Why are you requesting a refund?",
-                lambda x: 0 < len(x) <= 1000,
-            ),
-        }, "refund request")
-        if data is None:
-            return
+    async def refund_request(self, interaction, email, key, reason):
+        author = interaction.user
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
-        if not await self.db.keys.find_one({"product_key": data["key"], "email": data["email"]}):
-            return await channel.send(embed=ErrorEmbed("Refund Request Unsuccessful", "Key information incorrect!"))
+        if not await self.db.keys.find_one({"product_key": key, "email": email}):
+            return await respond(interaction, ErrorEmbed("Refund Request Unsuccessful", "Key information incorrect!"))
 
-        if await self.db.refunds.find_one({"product_key": data["key"], "status": "pending"}):
-            return await channel.send(embed=ErrorEmbed("Refund Request Unsuccessful", "A refund for this key is already pending."))
+        if await self.db.refunds.find_one({"product_key": key, "status": "pending"}):
+            return await respond(interaction, ErrorEmbed("Refund Request Unsuccessful", "A refund for this key is already pending."))
 
         result = await self.db.refunds.insert_one({
             "user": author.id,
-            "email": data["email"],
-            "product_key": data["key"],
-            "reason": data["reason"],
+            "email": email,
+            "product_key": key,
+            "reason": reason,
             "status": "pending",
             "created_at": datetime.now(),
         })
         refund_id = str(result.inserted_id)
 
-        embed = Embed("Refund Request", data["reason"], colour=0xFFA500, timestamp=True)
-        embed.add_field("Email", data["email"], False)
-        embed.add_field("Key", data["key"], False)
+        embed = Embed("Refund Request", reason, colour=0xFFA500, timestamp=True)
+        embed.add_field("Email", email, False)
+        embed.add_field("Key", key, False)
         embed.add_field("User", f"{author.mention} ({author} | {author.id})", False)
         user_footer(embed, author)
 
@@ -381,83 +501,86 @@ class DMListener(Cog):
         view.add_item(RefundButton("deny", refund_id))
 
         try:
-            owner = await self.bot.fetch_user(self.bot.owner_id)
-            await owner.send(embed=embed, view=view)
+            await self.dm_owner(embed, view)
         except discord.HTTPException as e:
             print(f"Could not DM owner about refund {refund_id}: {e}")
             await self.db.refunds.delete_one({"_id": result.inserted_id})
-            return await channel.send(embed=ErrorEmbed("Refund Request Failed", "Your request could not be submitted. Please try again later."))
+            return await respond(interaction, ErrorEmbed("Refund Request Failed", "Your request could not be submitted. Please try again later."))
 
-        await channel.send(embed=Embed(
+        await respond(interaction, Embed(
             "Refund Requested",
             "Your refund request has been submitted. You will receive a DM once it has been reviewed.",
             colour=0x00FF00,
         ))
 
-    async def contact_owner(self, channel, author):
-        last = contact_cooldowns.get(author.id)
-        if last and datetime.now() - last < CONTACT_COOLDOWN:
-            minutes = int((CONTACT_COOLDOWN - (datetime.now() - last)).total_seconds() // 60) + 1
-            return await channel.send(embed=ErrorEmbed("Slow Down", f"You can send another message in {minutes} minute(s)."))
+    async def contact_owner(self, interaction, message):
+        author = interaction.user
 
-        data = await self.ask_all(channel, author, {
-            "message": (
-                "What do you need help with? Describe it in a single message.",
-                lambda x: 0 < len(x) <= 2000,
-            ),
-        }, "message")
-        if data is None:
-            return
+        # An open conversation already exists: add the message to it.
+        if conv := await self.db.conversations.find_one({"user": author.id, "status": "open"}):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                await post_to_conversation(self.bot, conv, author, message, from_owner=False)
+            except discord.HTTPException as e:
+                print(f"Could not deliver message in conversation {conv['_id']}: {e}")
+                return await respond(interaction, ErrorEmbed("Message Failed", "Your message could not be sent. Please try again later."))
+            return await respond(interaction, Embed(
+                "Message Sent",
+                "Your message was added to your open conversation. You will receive a DM from me when you get a reply.",
+                colour=0x00FF00,
+            ))
 
-        embed = Embed("Support Message", data["message"], colour=0x1E90FF, timestamp=True)
-        embed.add_field("User", f"{author.mention} ({author} | {author.id})", False)
-        user_footer(embed, author)
+        if minutes := cooldown_left(contact_cooldowns, author.id, CONTACT_COOLDOWN):
+            return await respond(interaction, ErrorEmbed("Slow Down", f"You can start another conversation in {minutes} minute(s)."))
 
-        view = discord.ui.View(timeout=None)
-        view.add_item(ReplyButton(author.id))
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
+        result = await self.db.conversations.insert_one({
+            "user": author.id,
+            "status": "open",
+            "created_at": datetime.now(),
+            "messages": [{"from": "user", "content": message, "at": datetime.now()}],
+        })
+        conv_id = str(result.inserted_id)
+
+        embed = conversation_embed("New Support Conversation", message, conv_id, author, 0x1E90FF, show_user=True)
         try:
-            owner = await self.bot.fetch_user(self.bot.owner_id)
-            await owner.send(embed=embed, view=view)
+            await self.dm_owner(embed, conversation_view(conv_id))
         except discord.HTTPException as e:
             print(f"Could not DM owner a support message: {e}")
-            return await channel.send(embed=ErrorEmbed("Message Failed", "Your message could not be sent. Please try again later."))
+            await self.db.conversations.delete_one({"_id": result.inserted_id})
+            return await respond(interaction, ErrorEmbed("Message Failed", "Your message could not be sent. Please try again later."))
 
         contact_cooldowns[author.id] = datetime.now()
-        await channel.send(embed=Embed(
+        await respond(interaction, Embed(
             "Message Sent",
-            "Your message has been sent. You will receive a DM here when you get a reply.",
+            "Your message has been sent. You will receive a DM from me when you get a reply, and you can reply back from there.",
             colour=0x00FF00,
         ))
 
+    @app_commands.command(name="support", description="Open the zBot support menu")
+    @app_commands.allowed_installs(guilds=True, users=False)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=False)
+    async def support(self, interaction):
+        await interaction.response.send_message(embed=menu_embed(), view=self.menu, ephemeral=True)
+
     @Cog.listener()
     async def on_message(self, message):
+        # Any DM opens the menu. DM content is available without the
+        # privileged message_content intent, but the menu doesn't need it.
         if message.author.bot or not isinstance(message.channel, discord.DMChannel):
             return
 
-        if message.channel.id in user_states:
+        # Don't spam a new menu for every message in a burst.
+        if cooldown_left(menu_cooldowns, message.author.id, MENU_COOLDOWN):
             return
+        menu_cooldowns[message.author.id] = datetime.now()
 
-        embed = Embed(
-            "Support Menu",
-            "🔑 Reset a key (purchased through the website)\n"
-            "📧 Recover your key(s) by email\n"
-            "💸 Request a refund\n"
-            "💬 Something else\n\n"
-            "❌ Cancel this request",
-        )
-        msg = await message.channel.send(embed=embed)
-
-        user_states[message.channel.id] = {
-            "message": message,
-            "menu_id": msg.id,
-            "busy": False,
-        }
-
-        for emoji in MENU_EMOJIS:
-            await msg.add_reaction(emoji)
+        await message.channel.send(embed=menu_embed(), view=self.menu)
 
 
 async def setup(bot):
-    bot.add_dynamic_items(RefundButton, ReplyButton)
-    await bot.add_cog(DMListener(bot))
+    cog = DMListener(bot)
+    bot.add_view(cog.menu)
+    bot.add_dynamic_items(RefundButton, ConversationButton)
+    await bot.add_cog(cog)
