@@ -9,6 +9,7 @@ from email.message import EmailMessage
 import discord
 from bson import ObjectId
 from discord import app_commands
+from discord.ext import tasks
 from discord.ext.commands import Cog
 
 from classes.embed import Embed, ErrorEmbed
@@ -19,6 +20,7 @@ key_regex = r'^[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{1
 RECOVERY_COOLDOWN = timedelta(minutes=15)
 CONTACT_COOLDOWN = timedelta(minutes=10)
 MENU_COOLDOWN = timedelta(minutes=1)
+REPLY_REMINDER = timedelta(hours=24)  # remind the owner about unanswered conversations
 
 recovery_cooldowns = {}
 contact_cooldowns = {}
@@ -267,9 +269,14 @@ class RefundButton(discord.ui.DynamicItem[discord.ui.Button], template=r"refund:
 
 
 # ------------------------------------------------------------- conversations
-# "Something else" opens a conversation between the user and the owner. Every
-# message is DMed to the other side with Reply / Close buttons, so it can go
-# back and forth any number of times. History is kept in db.conversations.
+# "Something else" opens a conversation between the user and the owner.
+# Owner side: ONE message per conversation holding the whole transcript. It is
+# edited when the owner acts, and reposted (old one deleted) when the user
+# writes, so it jumps to the bottom of the inbox and notifies the owner.
+# User side: each support reply arrives as its own DM with Reply / Close.
+# History is kept in db.conversations.
+
+TRANSCRIPT_LIMIT = 3900  # embed descriptions max out at 4096 characters
 
 
 def conversation_view(conv_id):
@@ -279,16 +286,93 @@ def conversation_view(conv_id):
     return view
 
 
-def conversation_embed(title, content, conv_id, sender, colour, show_user=False):
+def conversation_embed(title, content, conv_id, sender, colour):
     embed = Embed(title, content, colour=colour, timestamp=True)
-    if show_user:
-        embed.add_field("User", f"{sender.mention} ({sender} | {sender.id})", False)
     embed.set_footer(f"{sender} | Conversation {conv_id}", sender.display_avatar.url)
     return embed
 
 
+def needs_reminder(conv, now):
+    """Open, last word is the user's, unanswered for REPLY_REMINDER, and not reminded in the last REPLY_REMINDER."""
+    if conv["status"] != "open" or not conv["messages"]:
+        return False
+    last = conv["messages"][-1]
+    if last["from"] != "user" or now - last["at"] < REPLY_REMINDER:
+        return False
+    reminded = conv.get("reminded_at")
+    return not reminded or reminded < last["at"] or now - reminded >= REPLY_REMINDER
+
+
+def transcript_embed(conv, user, reminder=False):
+    """The owner's single message for a conversation: full transcript plus status."""
+    entries = []
+    for message in conv["messages"]:
+        who = user.name if message["from"] == "user" else "You"
+        entries.append(f"**{who}** · {discord.utils.format_dt(message['at'], 'f')}\n{message['content']}")
+
+    # Keep the newest messages that fit.
+    body = ""
+    for entry in reversed(entries):
+        candidate = entry + ("\n\n" + body if body else "")
+        if len(candidate) > TRANSCRIPT_LIMIT:
+            body = "*… earlier messages omitted*\n\n" + body
+            break
+        body = candidate
+
+    if conv["status"] != "open":
+        colour, status = 0xFF0000, f"Closed by {'you' if conv.get('closed_by') == 'owner' else 'user'}"
+    elif conv["messages"][-1]["from"] == "user":
+        colour = 0xFFA500
+        status = f"Awaiting your reply since {discord.utils.format_dt(conv['messages'][-1]['at'], 'R')}"
+    else:
+        colour, status = 0x1E90FF, "Waiting for user"
+
+    title = "⏰ No reply in 24h: Support Conversation" if reminder else "Support Conversation"
+    embed = Embed(title, body, colour=colour, timestamp=True)
+    embed.add_field("User", f"{user.mention} ({user} | {user.id})", True)
+    embed.add_field("Status", status, True)
+    embed.set_footer(f"Conversation {conv['_id']}", user.display_avatar.url)
+    return embed
+
+
+async def add_message(client, conv, from_owner, content):
+    entry = {"from": "owner" if from_owner else "user", "content": content, "at": datetime.now()}
+    await client.db.conversations.update_one({"_id": conv["_id"]}, {"$push": {"messages": entry}})
+    conv["messages"].append(entry)
+
+
+async def close_conversation(client, conv, from_owner):
+    closed = {"status": "closed", "closed_at": datetime.now(), "closed_by": "owner" if from_owner else "user"}
+    await client.db.conversations.update_one({"_id": conv["_id"]}, {"$set": closed})
+    conv.update(closed)
+
+
+async def refresh_owner_message(client, conv, repost, reminder=False):
+    """Edit the owner's message for this conversation in place, or repost it at the bottom."""
+    user = await client.fetch_user(conv["user"])
+    embed = transcript_embed(conv, user, reminder)
+    view = conversation_view(str(conv["_id"])) if conv["status"] == "open" else None
+
+    owner = await client.fetch_user(client.owner_id)
+    channel = owner.dm_channel or await owner.create_dm()
+
+    old_id = conv.get("owner_message_id")
+    if old_id:
+        old = channel.get_partial_message(old_id)
+        try:
+            if not repost:
+                return await old.edit(embed=embed, view=view)
+            await old.delete()
+        except discord.NotFound:
+            pass
+
+    message = await channel.send(embed=embed, view=view)
+    conv["owner_message_id"] = message.id
+    await client.db.conversations.update_one({"_id": conv["_id"]}, {"$set": {"owner_message_id": message.id}})
+
+
 async def mark_message(interaction, name, value, colour=None):
-    """Record what happened on the message whose button was pressed and remove its buttons."""
+    """On a user's DM: record what happened on the pressed message and remove its buttons."""
     embed = interaction.message.embeds[0]
     if colour is not None:
         embed.colour = colour
@@ -297,22 +381,30 @@ async def mark_message(interaction, name, value, colour=None):
     await interaction.response.edit_message(embed=embed, view=None)
 
 
-async def post_to_conversation(client, conv, sender, content, from_owner):
-    """Append a message to a conversation and DM it to the other side."""
+async def owner_reply(interaction, conv, content):
+    client = interaction.client
     conv_id = str(conv["_id"])
-    await client.db.conversations.update_one(
-        {"_id": conv["_id"]},
-        {"$push": {"messages": {"from": "owner" if from_owner else "user", "content": content, "at": datetime.now()}}},
-    )
+    try:
+        user = await client.fetch_user(conv["user"])
+        await user.send(
+            embed=conversation_embed("Reply From Support", content, conv_id, interaction.user, 0x00FF00),
+            view=conversation_view(conv_id),
+        )
+    except discord.HTTPException:
+        return await interaction.response.send_message("Could not DM the user, so the reply was not sent.", ephemeral=True)
 
-    if from_owner:
-        recipient = await client.fetch_user(conv["user"])
-        embed = conversation_embed("Reply From Support", content, conv_id, sender, 0x00FF00)
-    else:
-        recipient = await client.fetch_user(client.owner_id)
-        embed = conversation_embed("New Reply", content, conv_id, sender, 0x1E90FF, show_user=True)
+    await add_message(client, conv, True, content)
+    await client.db.conversations.update_one({"_id": conv["_id"]}, {"$set": {"owner_message_id": interaction.message.id}})
+    await interaction.response.edit_message(embed=transcript_embed(conv, user), view=conversation_view(conv_id))
 
-    await recipient.send(embed=embed, view=conversation_view(conv_id))
+
+async def user_reply(interaction, conv, content):
+    await add_message(interaction.client, conv, False, content)
+    await mark_message(interaction, "Your reply", content)
+    try:
+        await refresh_owner_message(interaction.client, conv, repost=True)
+    except discord.HTTPException as e:
+        print(f"Could not update owner message for conversation {conv['_id']}: {e}")
 
 
 class ConversationReplyModal(discord.ui.Modal, title="Reply"):
@@ -329,13 +421,10 @@ class ConversationReplyModal(discord.ui.Modal, title="Reply"):
             return await interaction.response.send_message("This conversation has been closed.", ephemeral=True)
 
         content = self.reply.value.strip()
-        try:
-            await post_to_conversation(interaction.client, conv, interaction.user, content, self.from_owner)
-        except discord.HTTPException as e:
-            print(f"Could not deliver reply in conversation {self.conv_id}: {e}")
-            return await interaction.response.send_message("Your reply could not be delivered. Please try again later.", ephemeral=True)
-
-        await mark_message(interaction, "Your reply", content)
+        if self.from_owner:
+            await owner_reply(interaction, conv, content)
+        else:
+            await user_reply(interaction, conv, content)
 
 
 class ConversationButton(discord.ui.DynamicItem[discord.ui.Button], template=r"conv:(?P<action>reply|close):(?P<id>[0-9a-f]{24})"):
@@ -366,26 +455,31 @@ class ConversationButton(discord.ui.DynamicItem[discord.ui.Button], template=r"c
             return await interaction.response.send_message("This isn't your conversation.", ephemeral=True)
 
         if conv["status"] != "open":
+            if from_owner:
+                user = await client.fetch_user(conv["user"])
+                return await interaction.response.edit_message(embed=transcript_embed(conv, user), view=None)
             return await mark_message(interaction, "Closed", "This conversation has been closed.", 0xFF0000)
 
         if self.action == "reply":
             return await interaction.response.send_modal(ConversationReplyModal(self.conv_id, from_owner))
 
-        await client.db.conversations.update_one(
-            {"_id": conv["_id"]},
-            {"$set": {"status": "closed", "closed_at": datetime.now(), "closed_by": "owner" if from_owner else "user"}},
-        )
+        await close_conversation(client, conv, from_owner)
 
-        closer = "Support" if from_owner else f"{interaction.user} ({interaction.user.id})"
-        notice = ErrorEmbed("Conversation Closed", f"{closer} closed this conversation.", timestamp=True)
-        notice.set_footer(text=f"Conversation {self.conv_id}")
-        try:
-            other = await client.fetch_user(conv["user"] if from_owner else client.owner_id)
-            await other.send(embed=notice)
-        except discord.HTTPException:
-            pass
-
-        await mark_message(interaction, "Closed", "You closed this conversation.", 0xFF0000)
+        if from_owner:
+            user = await client.fetch_user(conv["user"])
+            notice = ErrorEmbed("Conversation Closed", "Support closed this conversation. DM me again if you need more help.", timestamp=True)
+            notice.set_footer(text=f"Conversation {self.conv_id}")
+            try:
+                await user.send(embed=notice)
+            except discord.HTTPException:
+                pass
+            await interaction.response.edit_message(embed=transcript_embed(conv, user), view=None)
+        else:
+            await mark_message(interaction, "Closed", "You closed this conversation.", 0xFF0000)
+            try:
+                await refresh_owner_message(client, conv, repost=True)
+            except discord.HTTPException as e:
+                print(f"Could not update owner message for conversation {conv['_id']}: {e}")
 
 
 # ----------------------------------------------------------------------- cog
@@ -396,6 +490,34 @@ class DMListener(Cog):
         self.bot = bot
         self.db = bot.db
         self.menu = SupportMenu(self)
+
+    async def cog_load(self):
+        self.reply_reminders.start()
+
+    async def cog_unload(self):
+        self.reply_reminders.cancel()
+
+    @tasks.loop(minutes=15)
+    async def reply_reminders(self):
+        """Repost unanswered conversations at the bottom of the owner's DMs as a reminder."""
+        now = datetime.now()
+        try:
+            async for conv in self.db.conversations.find({"status": "open"}):
+                if not needs_reminder(conv, now):
+                    continue
+                try:
+                    await refresh_owner_message(self.bot, conv, repost=True, reminder=True)
+                except discord.HTTPException as e:
+                    print(f"Could not send reminder for conversation {conv['_id']}: {e}")
+                    continue
+                await self.db.conversations.update_one({"_id": conv["_id"]}, {"$set": {"reminded_at": now}})
+        except Exception as e:
+            # Never let one bad run stop the loop.
+            print(f"Reply reminder check failed: {e}")
+
+    @reply_reminders.before_loop
+    async def before_reply_reminders(self):
+        await self.bot.wait_until_ready()
 
     async def log(self, title, description, user):
         try:
@@ -520,8 +642,9 @@ class DMListener(Cog):
         # An open conversation already exists: add the message to it.
         if conv := await self.db.conversations.find_one({"user": author.id, "status": "open"}):
             await interaction.response.defer(ephemeral=True, thinking=True)
+            await add_message(self.bot, conv, False, message)
             try:
-                await post_to_conversation(self.bot, conv, author, message, from_owner=False)
+                await refresh_owner_message(self.bot, conv, repost=True)
             except discord.HTTPException as e:
                 print(f"Could not deliver message in conversation {conv['_id']}: {e}")
                 return await respond(interaction, ErrorEmbed("Message Failed", "Your message could not be sent. Please try again later."))
@@ -536,20 +659,19 @@ class DMListener(Cog):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        result = await self.db.conversations.insert_one({
+        conv = {
             "user": author.id,
             "status": "open",
             "created_at": datetime.now(),
             "messages": [{"from": "user", "content": message, "at": datetime.now()}],
-        })
-        conv_id = str(result.inserted_id)
+        }
+        await self.db.conversations.insert_one(conv)  # sets conv["_id"]
 
-        embed = conversation_embed("New Support Conversation", message, conv_id, author, 0x1E90FF, show_user=True)
         try:
-            await self.dm_owner(embed, conversation_view(conv_id))
+            await refresh_owner_message(self.bot, conv, repost=True)
         except discord.HTTPException as e:
             print(f"Could not DM owner a support message: {e}")
-            await self.db.conversations.delete_one({"_id": result.inserted_id})
+            await self.db.conversations.delete_one({"_id": conv["_id"]})
             return await respond(interaction, ErrorEmbed("Message Failed", "Your message could not be sent. Please try again later."))
 
         contact_cooldowns[author.id] = datetime.now()

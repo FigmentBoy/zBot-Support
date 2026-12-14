@@ -4,7 +4,7 @@ A support bot for zBot. Users open the menu by DMing the bot or with `/support` 
 - 🔑 **Key reset**: clears the HWID on a key (once per week) after verifying the purchase email.
 - 📧 **Key recovery**: emails every key registered to an address to that address (via Gmail).
 - 💸 **Refund request**: sends the request to the owner by DM, with **Processed** / **Not Processed** buttons. The user gets a DM with the outcome.
-- 💬 **Something else**: starts a conversation with the owner. Every message is DMed to the other side with **Reply** and **Close** buttons, so the user and owner can go back and forth until either closes it. Conversations are stored in the `conversations` collection.
+- 💬 **Something else**: starts a conversation with the owner. The owner gets a single DM per conversation with the full transcript and **Reply** / **Close** buttons; it is reposted at the bottom (with a notification) whenever the user writes. The user gets each reply as its own DM, with the same buttons, so both sides can go back and forth until either closes it. If the user is left without a reply for 24 hours, the conversation is reposted to the owner as a ⏰ reminder (repeated every 24 hours until answered or closed). Conversations are stored in the `conversations` collection.
 
 The bot uses no privileged intents. Invite it with the `bot` and `applications.commands` scopes so `/support` is available.
 
