@@ -52,12 +52,25 @@ def cooldown_left(cooldowns, user_id, cooldown):
     return 0
 
 
-async def respond(interaction, embed):
+async def respond(interaction, embed=None, content=None):
     """Reply privately, whether or not the interaction was already deferred."""
+    kwargs = {"ephemeral": True}
+    if embed is not None:
+        kwargs["embed"] = embed
+    if content is not None:
+        kwargs["content"] = content
     if interaction.response.is_done():
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(**kwargs)
     else:
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.response.send_message(**kwargs)
+
+
+async def update_message(interaction, **kwargs):
+    """Edit the message the interaction came from, whether or not it was already deferred."""
+    if interaction.response.is_done():
+        await interaction.edit_original_response(**kwargs)
+    else:
+        await interaction.response.edit_message(**kwargs)
 
 
 def email_input():
@@ -201,12 +214,15 @@ async def resolve_refund(interaction, refund_id, processed, note=None):
     client = interaction.client
     status = "processed" if processed else "not processed"
 
+    # Acknowledge within Discord's 3 second window before any slow I/O.
+    await interaction.response.defer()
+
     doc = await client.db.refunds.find_one_and_update(
         {"_id": ObjectId(refund_id), "status": "pending"},
         {"$set": {"status": status, "resolved_at": datetime.now(), "note": note}},
     )
     if not doc:
-        return await interaction.response.send_message("This refund request was already handled.", ephemeral=True)
+        return await respond(interaction, content="This refund request was already handled.")
 
     if processed:
         user_embed = Embed("Refund Processed", f"Your refund for key `{doc['product_key']}` has been processed. You should receive the funds back to your original payment method within 5 days.", colour=0x00FF00, timestamp=True)
@@ -228,7 +244,7 @@ async def resolve_refund(interaction, refund_id, processed, note=None):
     if note:
         embed.add_field(name="Note", value=note, inline=False)
 
-    await interaction.response.edit_message(embed=embed, view=None)
+    await update_message(interaction, embed=embed, view=None)
 
 
 class RefundDenyModal(discord.ui.Modal, title="Refund not processed"):
@@ -378,7 +394,7 @@ async def mark_message(interaction, name, value, colour=None):
         embed.colour = colour
     if len(embed.fields) < 25:
         embed.add_field(name=name, value=value[:1024], inline=False)
-    await interaction.response.edit_message(embed=embed, view=None)
+    await update_message(interaction, embed=embed, view=None)
 
 
 async def owner_reply(interaction, conv, content):
@@ -391,11 +407,11 @@ async def owner_reply(interaction, conv, content):
             view=conversation_view(conv_id),
         )
     except discord.HTTPException:
-        return await interaction.response.send_message("Could not DM the user, so the reply was not sent.", ephemeral=True)
+        return await respond(interaction, content="Could not DM the user, so the reply was not sent.")
 
     await add_message(client, conv, True, content)
     await client.db.conversations.update_one({"_id": conv["_id"]}, {"$set": {"owner_message_id": interaction.message.id}})
-    await interaction.response.edit_message(embed=transcript_embed(conv, user), view=conversation_view(conv_id))
+    await update_message(interaction, embed=transcript_embed(conv, user), view=conversation_view(conv_id))
 
 
 async def user_reply(interaction, conv, content):
@@ -416,9 +432,22 @@ class ConversationReplyModal(discord.ui.Modal, title="Reply"):
         self.from_owner = from_owner
 
     async def on_submit(self, interaction):
-        conv = await interaction.client.db.conversations.find_one({"_id": ObjectId(self.conv_id)})
-        if not conv or conv["status"] != "open":
-            return await interaction.response.send_message("This conversation has been closed.", ephemeral=True)
+        # Acknowledge first: the work below (DB, fetching users, DMs) can take longer than 3 seconds.
+        await interaction.response.defer()
+
+        client = interaction.client
+        conv = await client.db.conversations.find_one({"_id": ObjectId(self.conv_id)})
+        if not conv:
+            return await respond(interaction, content="This conversation no longer exists.")
+        if not self.from_owner and interaction.user.id != conv["user"]:
+            return await respond(interaction, content="This isn't your conversation.")
+        if conv["status"] != "open":
+            if self.from_owner:
+                user = await client.fetch_user(conv["user"])
+                await update_message(interaction, embed=transcript_embed(conv, user), view=None)
+            else:
+                await mark_message(interaction, "Closed", "This conversation has been closed.", 0xFF0000)
+            return await respond(interaction, content="This conversation has been closed.")
 
         content = self.reply.value.strip()
         if self.from_owner:
@@ -446,22 +475,28 @@ class ConversationButton(discord.ui.DynamicItem[discord.ui.Button], template=r"c
 
     async def callback(self, interaction):
         client = interaction.client
+        from_owner = interaction.user.id == client.owner_id
+
+        # A modal must be the first response, so open it before touching the
+        # database; the conversation is checked when the modal is submitted.
+        if self.action == "reply":
+            return await interaction.response.send_modal(ConversationReplyModal(self.conv_id, from_owner))
+
+        # Acknowledge within Discord's 3 second window before any slow I/O.
+        await interaction.response.defer()
+
         conv = await client.db.conversations.find_one({"_id": ObjectId(self.conv_id)})
         if not conv:
-            return await interaction.response.send_message("This conversation no longer exists.", ephemeral=True)
+            return await respond(interaction, content="This conversation no longer exists.")
 
-        from_owner = interaction.user.id == client.owner_id
         if not from_owner and interaction.user.id != conv["user"]:
-            return await interaction.response.send_message("This isn't your conversation.", ephemeral=True)
+            return await respond(interaction, content="This isn't your conversation.")
 
         if conv["status"] != "open":
             if from_owner:
                 user = await client.fetch_user(conv["user"])
-                return await interaction.response.edit_message(embed=transcript_embed(conv, user), view=None)
+                return await update_message(interaction, embed=transcript_embed(conv, user), view=None)
             return await mark_message(interaction, "Closed", "This conversation has been closed.", 0xFF0000)
-
-        if self.action == "reply":
-            return await interaction.response.send_modal(ConversationReplyModal(self.conv_id, from_owner))
 
         await close_conversation(client, conv, from_owner)
 
@@ -473,7 +508,7 @@ class ConversationButton(discord.ui.DynamicItem[discord.ui.Button], template=r"c
                 await user.send(embed=notice)
             except discord.HTTPException:
                 pass
-            await interaction.response.edit_message(embed=transcript_embed(conv, user), view=None)
+            await update_message(interaction, embed=transcript_embed(conv, user), view=None)
         else:
             await mark_message(interaction, "Closed", "You closed this conversation.", 0xFF0000)
             try:
@@ -638,10 +673,10 @@ class DMListener(Cog):
 
     async def contact_owner(self, interaction, message):
         author = interaction.user
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
         # An open conversation already exists: add the message to it.
         if conv := await self.db.conversations.find_one({"user": author.id, "status": "open"}):
-            await interaction.response.defer(ephemeral=True, thinking=True)
             await add_message(self.bot, conv, False, message)
             try:
                 await refresh_owner_message(self.bot, conv, repost=True)
@@ -656,8 +691,6 @@ class DMListener(Cog):
 
         if minutes := cooldown_left(contact_cooldowns, author.id, CONTACT_COOLDOWN):
             return await respond(interaction, ErrorEmbed("Slow Down", f"You can start another conversation in {minutes} minute(s)."))
-
-        await interaction.response.defer(ephemeral=True, thinking=True)
 
         conv = {
             "user": author.id,
