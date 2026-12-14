@@ -3,6 +3,7 @@ import functools
 import re
 import smtplib
 import ssl
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 
@@ -26,6 +27,12 @@ recovery_cooldowns = {}
 contact_cooldowns = {}
 menu_cooldowns = {}
 
+# Emails get their own threads. On the shared default executor a stalled SMTP
+# connection would hold threads that aiohttp also needs for DNS lookups, which
+# slowly starves the bot's requests to Discord until it is restarted.
+EMAIL_TIMEOUT = 30  # seconds, for connecting to and talking with Gmail
+email_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="email")
+
 
 def send_email(user, password, to, subject, body):
     msg = EmailMessage()
@@ -34,7 +41,7 @@ def send_email(user, password, to, subject, body):
     msg["Subject"] = subject
     msg.set_content(body)
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context()) as smtp:
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=EMAIL_TIMEOUT) as smtp:
         smtp.login(user, password)
         smtp.send_message(msg)
 
@@ -604,7 +611,7 @@ class DMListener(Cog):
             )
             try:
                 await asyncio.get_running_loop().run_in_executor(
-                    None,
+                    email_executor,
                     functools.partial(send_email, self.bot.gmail_user, self.bot.gmail_pw, email, "Your zBot key(s)", body),
                 )
             except (smtplib.SMTPException, OSError) as e:

@@ -1,4 +1,5 @@
 import os
+import sys
 
 import discord
 from discord.ext import commands
@@ -6,6 +7,9 @@ from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
 
 load_dotenv()
+
+# pm2 captures stdout to a file; flush each line so logs appear immediately.
+sys.stdout.reconfigure(line_buffering=True)
 
 modules = [
     "cogs.DMListener",
