@@ -726,27 +726,6 @@ class DMListener(Cog):
         await interaction.response.send_message(embed=menu_embed(), view=self.menu, ephemeral=True)
 
     @Cog.listener()
-    async def on_interaction(self, interaction):
-        """Diagnostics: log how late each interaction arrives and whether it is acknowledged in time."""
-        received = discord.utils.utcnow()
-        arrival = (received - interaction.created_at).total_seconds()
-        name = (interaction.data or {}).get("custom_id") or (interaction.data or {}).get("name") or interaction.type.name
-        print(
-            f"[interaction] {name} from {interaction.user.id}: arrived {arrival:.2f}s after it was created, "
-            f"gateway latency {self.bot.latency * 1000:.0f}ms",
-            flush=True,
-        )
-
-        # Discord requires an acknowledgement within 3 seconds of creation.
-        await asyncio.sleep(max(0.0, 2.5 - arrival))
-        elapsed = (discord.utils.utcnow() - interaction.created_at).total_seconds()
-        if not interaction.response.is_done():
-            print(f"[interaction] {name}: NOT acknowledged after {elapsed:.2f}s (will time out)", flush=True)
-        elif elapsed > 4:
-            # The check itself ran late: something is blocking the bot's event loop.
-            print(f"[interaction] {name}: check ran {elapsed:.2f}s after creation, event loop is lagging", flush=True)
-
-    @Cog.listener()
     async def on_message(self, message):
         # Any DM opens the menu. DM content is available without the
         # privileged message_content intent, but the menu doesn't need it.
