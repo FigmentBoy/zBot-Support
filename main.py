@@ -1,71 +1,48 @@
-import discord
-from discord.ext.commands import CommandNotFound
-from discord.ext import commands
-import motor
-from motor.motor_asyncio import AsyncIOMotorDatabase
-
-from classes.embed import ErrorEmbed
-from dotenv import load_dotenv
 import os
+
+import discord
+from discord.ext import commands
+from dotenv import load_dotenv
+from motor.motor_asyncio import AsyncIOMotorClient
 
 load_dotenv()
 
 modules = [
     "cogs.DMListener",
-    "cogs.ThreadListener",
 ]
+
 
 class SupportBot(commands.Bot):
     def __init__(self):
-        self.db  = motor.motor_asyncio.AsyncIOMotorClient(os.environ["mongodb_uri"]).get_database("users")
-        self.guild = os.environ["guild"]
-        self.channel = os.environ["channel"]
-        
+        self.db = AsyncIOMotorClient(os.environ["mongodb_uri"]).get_database("users")
+        self.channel = int(os.environ["channel"])  # log channel
+        self.gmail_user = os.environ["GMAIL_USER"]
+        self.gmail_pw = os.environ["GMAIL_PW"]
+
+        # Default intents contain no privileged intents (no members, presences
+        # or message_content). Message content in DMs is still delivered
+        # without the message_content intent, which is all this bot needs.
         intents = discord.Intents.default()
-        intents.reactions = True
-        intents.guilds = True
-        
+
         super().__init__(
-            command_prefix='=',
-            case_insensitive=True,
-            intents=intents
+            command_prefix=commands.when_mentioned,
+            intents=intents,
+            owner_id=int(os.environ["OWNER"]),
+            help_command=None,
         )
 
+    async def setup_hook(self):
         for module in modules:
             try:
-                self.load_extension(module)
+                await self.load_extension(module)
             except Exception as e:
-                print(f'Error loading module {module}:')
-                print(e);
+                print(f"Error loading module {module}:")
+                print(e)
             else:
                 print(f"Module {module} loaded successfully")
-                
+
     async def on_ready(self):
         print(f"Logged in as {self.user.name}!")
-
-    async def on_command_error(self, ctx, error):
-        if not isinstance(error, CommandNotFound):
-            if hasattr(error, "Embed"):
-                await ctx.send(embed=error.Embed)
-            elif isinstance(error, discord.Forbidden):
-                await ctx.send(
-                embed=ErrorEmbed("I don't have permissions to do that", "Change my permissions to use this function")
-            )
-            else:
-                if "`" not in str(error):
-                    await ctx.send(
-                        embed=ErrorEmbed(
-                            error.__class__.__name__,
-                            f"```cs\n[ {error} ]\n```"
-                        ),
-                    )
-                else:
-                    await ctx.send(
-                        embed=ErrorEmbed(
-                            error.__class__.__name__,
-                            str(error),
-                        ),
-                    )
 
 
 bot = SupportBot()

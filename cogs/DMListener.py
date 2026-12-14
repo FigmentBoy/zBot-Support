@@ -1,275 +1,370 @@
-from discord.ext.commands import *
+import asyncio
+import functools
+import re
+import smtplib
+import ssl
 from datetime import datetime, timedelta
+from email.message import EmailMessage
+
 import discord
-from discord import InvalidArgument
-from asyncio.exceptions import CancelledError
+from bson import ObjectId
+from discord.ext.commands import Cog
 
 from classes.embed import Embed, ErrorEmbed
-import io
-
-import re
 
 email_regex = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
 key_regex = r'^[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}$'
-        
+
+RECOVERY_COOLDOWN = timedelta(minutes=15)
+ANSWER_TIMEOUT = 300  # seconds to wait for each answer
+
+MENU_EMOJIS = ["🔑", "📧", "💸", "❌"]
+
 user_states = {}
-reactables = {}
-    
+recovery_cooldowns = {}
+
+
+def send_email(user, password, to, subject, body):
+    msg = EmailMessage()
+    msg["From"] = user
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context()) as smtp:
+        smtp.login(user, password)
+        smtp.send_message(msg)
+
+
+def user_footer(embed, user):
+    embed.set_footer(f"{user} | {user.id}", user.display_avatar.url)
+    return embed
+
+
+async def resolve_refund(interaction, refund_id, processed, note=None):
+    client = interaction.client
+    status = "processed" if processed else "not processed"
+
+    doc = await client.db.refunds.find_one_and_update(
+        {"_id": ObjectId(refund_id), "status": "pending"},
+        {"$set": {"status": status, "resolved_at": datetime.now(), "note": note}},
+    )
+    if not doc:
+        return await interaction.response.send_message("This refund request was already handled.", ephemeral=True)
+
+    if processed:
+        user_embed = Embed("Refund Processed", f"Your refund for key `{doc['product_key']}` has been processed. You should receive the funds back to your original payment method within 5 days.", colour=0x00FF00, timestamp=True)
+    else:
+        user_embed = ErrorEmbed("Refund Not Processed", f"Your refund for key `{doc['product_key']}` was not processed. This is usually because you purchased zBot over 30 days ago.", timestamp=True)
+    if note:
+        user_embed.add_field("Note", note, False)
+
+    delivered = True
+    try:
+        user = await client.fetch_user(doc["user"])
+        await user.send(embed=user_embed)
+    except (discord.NotFound, discord.Forbidden):
+        delivered = False
+
+    embed = interaction.message.embeds[0]
+    embed.colour = 0x00FF00 if processed else 0xFF0000
+    embed.add_field(name="Status", value=status.title() + ("" if delivered else " (could not DM user)"), inline=False)
+    if note:
+        embed.add_field(name="Note", value=note, inline=False)
+
+    await interaction.response.edit_message(embed=embed, view=None)
+
+
+class RefundDenyModal(discord.ui.Modal, title="Refund not processed"):
+    note = discord.ui.TextInput(label="Reason (sent to the user)", style=discord.TextStyle.paragraph, required=False, max_length=1000)
+
+    def __init__(self, refund_id):
+        super().__init__()
+        self.refund_id = refund_id
+
+    async def on_submit(self, interaction):
+        await resolve_refund(interaction, self.refund_id, False, self.note.value or None)
+
+
+class RefundButton(discord.ui.DynamicItem[discord.ui.Button], template=r"refund:(?P<action>done|deny):(?P<id>[0-9a-f]{24})"):
+    def __init__(self, action, refund_id):
+        super().__init__(
+            discord.ui.Button(
+                label="Processed" if action == "done" else "Not Processed",
+                style=discord.ButtonStyle.success if action == "done" else discord.ButtonStyle.danger,
+                custom_id=f"refund:{action}:{refund_id}",
+            )
+        )
+        self.action = action
+        self.refund_id = refund_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["action"], match["id"])
+
+    async def callback(self, interaction):
+        if interaction.user.id != interaction.client.owner_id:
+            return await interaction.response.send_message("Only the owner can handle refunds.", ephemeral=True)
+
+        if self.action == "done":
+            await resolve_refund(interaction, self.refund_id, True)
+        else:
+            await interaction.response.send_modal(RefundDenyModal(self.refund_id))
+
 
 class DMListener(Cog):
     def __init__(self, bot):
         self.bot = bot
         self.db = bot.db
-        
-    @command()
-    async def cancel(self, ctx, *, closing_message="No message provided."):
-        if ctx.author.bot or not isinstance(ctx.channel, discord.DMChannel):
-            return
-        
-        if data := await self.db.ModMail.find_one({"user": ctx.author.id, "open": True}):
-            channel = await self.bot.fetch_channel(data.get("thread_id", 0))
-            guild = channel.guild
-            
-            embed = Embed("Ticket Cancelled", closing_message, colour=0xFF0000, timestamp=True)
-            embed.set_footer(f"{guild.name} | {guild.id}", guild.icon.url if guild.icon else discord.Embed.Empty)
 
-            files = []
-            for file in ctx.message.attachments:
-                saved_file = io.BytesIO()
-                await file.save(saved_file)
-                files.append(discord.File(saved_file, file.filename))
-            
-                
-            embed.set_footer(
-                f"{ctx.author.name}#{ctx.author.discriminator} | {ctx.author.id}",
-                ctx.author.avatar.url if ctx.author.avatar else discord.Embed.Empty,
-            )
-            
-            await ctx.author.send(embed=embed, files=files)
-            
-            for file in files:
-                file.reset()
-            
-            await channel.send(embed=embed, files=files)
-            
-            await self.db.ModMail.find_one_and_update({"user": ctx.author.id, "open": True}, {"$set": {"open": False}})
-            await channel.edit(name=f"{ctx.author.name}#{ctx.author.discriminator} | {ctx.author.id}", archived=True, locked=True)
-            
-            e = Embed(title="Cancelled Ticket", colour=0xFF0000, timestamp=True)
-            e.set_footer(
-                f"{ctx.author.name}#{ctx.author.discriminator} | {ctx.author.id}",
-                ctx.author.avatar.url if ctx.author.avatar else discord.Embed.Empty,
-            )
-            
-            msg = channel.parent.get_partial_message(data.get("message_id", 0))
-            
-            await msg.edit(embed=e)
-        else:
-            return await ctx.send("There are no open support tickets!")
-    
-    async def ask(self, channel, m, name, question, converter, n=3):
+    async def ask(self, channel, author, name, question, converter, process, n=3):
         error = ""
-        
+
         def check_msg(msg):
-            return isinstance(msg.channel, discord.DMChannel) and (
-                msg.author.id == m.author.id
+            return (
+                isinstance(msg.channel, discord.DMChannel)
+                and msg.author.id == author.id
                 and msg.content
                 and msg.channel.id == channel.id
             )
-        
+
         for i in range(n):
             embed = Embed(
-                    name,
-                    (error + "\n" if error else "") + "\n" + question,
-                    color=0x00FF00,
-                )
-            embed.set_footer(text=f"Type cancel to end the key reset process | {i+1}/{n}")
-            await channel.send(
-                embed=embed
+                name,
+                (error + "\n" if error else "") + "\n" + question,
+                colour=0x00FF00,
             )
-
-            msg = await self.bot.wait_for("message", check=check_msg)
-            if msg.content.lower().strip() == "cancel":
-                await channel.send(embed=ErrorEmbed("Cancelled", "You cancelled the key reset process."))
-                del user_states[channel.id]
-                return None
-            
-            result = converter(msg.content)
-            if result:
-                return msg.content
-            else:
-                error = f"{msg.content} is not a proper {name}"
-        else:
-            await channel.send(embed=ErrorEmbed("Cancelled", "You have exceeded maximum amount of wrong attempts and the key reset process has been cancelled."))
-            del user_states[channel.id]
-            return None
-        
-    
-    @Cog.listener()
-    async def on_raw_reaction_add(self, payload):
-        if payload.user_id == self.bot.user.id:
-            return
-
-        if payload.member:
-            return
-
-        if payload.emoji.name in ["🔑", "🗣️", "❌"] and payload.channel_id in user_states:
-            channel = await self.bot.fetch_channel(payload.channel_id)
-            msg = await channel.fetch_message(payload.message_id)
-            await msg.delete()
-            
-            if payload.emoji.name == "🗣️":
-                await self.create_ticket(user_states.get(payload.channel_id, {}).get("message"))
-                del user_states[payload.channel_id]
-            elif payload.emoji.name == "❌":
-                del user_states[payload.channel_id]
-            elif payload.emoji.name == "🔑":     
-                questions = {
-                    "email": (
-                        "Type in the email (case-sensitive) that you purchased zBot with",
-                        lambda x : re.fullmatch(email_regex, x)
-                    ),
-                    "key": (
-                        "Enter the key you want to reset",
-                        lambda x : re.fullmatch(key_regex, x, re.IGNORECASE)
-                    )
-                }
-                
-                data = {}
-                for name, (question, converter) in questions.items():
-                    data[name] = await self.ask(channel, user_states[payload.channel_id]["message"], name, question, converter)
-                    if data.get(name, None) == None:  
-                        return
-
-                
-                if await self.db.keys.find_one_and_update(
-                    {
-                        "$or": [ {"product_key": data["key"], "email": data["email"], "datetime": {"$lte": datetime.now() - timedelta(weeks=1) } }, 
-                                 {"product_key": data["key"], "email": data["email"], "datetime": {"$exists": False } } ] 
-                    }, {"$set": {"hwid": None, "datetime": datetime.now()}}):
-                    
-                    await self.db.logs.insert_one({
-                        "timestamp": datetime.now(),
-                        "product_key": data["key"],
-                        "email": data["email"],
-                        "note": f"Key unlocked by user"
-                    })
-                    
-                    await channel.send(embed=Embed("Key Reset Successfully", "Your key was successfully reset!", colour=0x00FF00))
-                    
-                    c = await self.bot.fetch_channel(self.bot.channel)
-                    e = Embed("Key Reset", f"{data.get('key')}", timestamp=True)
-                    m = user_states[payload.channel_id]["message"]
-                    e.set_footer(
-                        f"{m.author.name}#{m.author.discriminator} | {m.author.id}",
-                        m.author.avatar.url if m.author.avatar else discord.Embed.Empty,
-                    )
-                    await c.send(embed=e)
-                else:
-                    await channel.send(embed=Embed("Key Reset Unsuccessful", "Key information incorrect!\nRemember that you can only reset a key once a week!", colour=0xFF0000))
-                
-                del user_states[payload.channel_id]
-            
-    @Cog.listener()
-    async def on_message(self, message):
-        if message.content.startswith("=") or message.author.id == self.bot.user.id or not isinstance(message.channel, discord.DMChannel):
-            return
-        
-        if data := await self.db.ModMail.find_one({"user": message.author.id, "open": True}):
-            channel = await self.bot.fetch_channel(data.get("thread_id", 0))
-            guild = channel.guild
-            
-            embed = Embed("Message Sent", message.content, colour=0x00FF00, timestamp=True)
-            embed.set_footer(f"{guild.name} | Type =cancel to close this ticket", guild.icon.url if guild.icon else discord.Embed.Empty)
-
-            files = []
-            for file in message.attachments:
-                saved_file = io.BytesIO()
-                await file.save(saved_file)
-                files.append(discord.File(saved_file, file.filename))
-                
-            dm_message = await message.channel.send(embed=embed, files=files)
-
-            for file in files:
-                file.reset()
-                
-            embed.title = "Message Received"
-            embed.set_footer(
-                f"{message.author.name}#{message.author.discriminator} | {message.author.id}",
-                message.author.avatar.url if message.author.avatar else discord.Embed.Empty,
-            )
-
-            for count, attachment in enumerate(
-                [attachment.url for attachment in dm_message.attachments], start=1
-            ):
-                embed.add_field(f"Attachment {count}", attachment, False)
-
-            
+            embed.set_footer(text=f"Type cancel to end the {process} process | {i+1}/{n}")
+            await channel.send(embed=embed)
 
             try:
-                await channel.send(embed=embed, files=files)
-            except discord.Forbidden:
-                await dm_message.delete()
-                await message.channel.send(
-                    embed=ErrorEmbed("The bot is missing permissions. Please contact an admin on the server.")
-                )
+                msg = await self.bot.wait_for("message", check=check_msg, timeout=ANSWER_TIMEOUT)
+            except asyncio.TimeoutError:
+                await channel.send(embed=ErrorEmbed("Cancelled", f"You took too long to answer and the {process} process has been cancelled."))
+                return None
+
+            if msg.content.lower().strip() == "cancel":
+                await channel.send(embed=ErrorEmbed("Cancelled", f"You cancelled the {process} process."))
+                return None
+
+            content = msg.content.strip()
+            if converter(content):
+                return content
+            error = f"{content} is not a proper {name}"
+
+        await channel.send(embed=ErrorEmbed("Cancelled", f"You have exceeded maximum amount of wrong attempts and the {process} process has been cancelled."))
+        return None
+
+    async def ask_all(self, channel, author, questions, process):
+        data = {}
+        for name, (question, converter) in questions.items():
+            answer = await self.ask(channel, author, name, question, converter, process)
+            if answer is None:
+                return None
+            data[name] = answer
+        return data
+
+    async def log(self, title, description, user):
+        try:
+            c = await self.bot.fetch_channel(self.bot.channel)
+            await c.send(embed=user_footer(Embed(title, description, timestamp=True), user))
+        except discord.HTTPException as e:
+            print(f"Could not send log message: {e}")
+
+    @Cog.listener()
+    async def on_raw_reaction_add(self, payload):
+        if payload.user_id == self.bot.user.id or payload.member:
+            return
+
+        if payload.emoji.name not in MENU_EMOJIS or payload.channel_id not in user_states:
+            return
+
+        state = user_states[payload.channel_id]
+        if payload.message_id != state["menu_id"] or state["busy"]:
+            return
+        state["busy"] = True
+
+        try:
+            channel = await self.bot.fetch_channel(payload.channel_id)
+            await channel.get_partial_message(payload.message_id).delete()
+
+            author = state["message"].author
+            if payload.emoji.name == "🔑":
+                await self.key_reset(channel, author)
+            elif payload.emoji.name == "📧":
+                await self.key_recovery(channel, author)
+            elif payload.emoji.name == "💸":
+                await self.refund_request(channel, author)
+        finally:
+            user_states.pop(payload.channel_id, None)
+
+    async def key_reset(self, channel, author):
+        data = await self.ask_all(channel, author, {
+            "email": (
+                "Type in the email (case-sensitive) that you purchased zBot with",
+                lambda x: re.fullmatch(email_regex, x),
+            ),
+            "key": (
+                "Enter the key you want to reset",
+                lambda x: re.fullmatch(key_regex, x, re.IGNORECASE),
+            ),
+        }, "key reset")
+        if data is None:
+            return
+
+        if await self.db.keys.find_one_and_update(
+            {
+                "$or": [{"product_key": data["key"], "email": data["email"], "datetime": {"$lte": datetime.now() - timedelta(weeks=1)}},
+                        {"product_key": data["key"], "email": data["email"], "datetime": {"$exists": False}}]
+            }, {"$set": {"hwid": None, "datetime": datetime.now()}}):
+
+            await self.db.logs.insert_one({
+                "timestamp": datetime.now(),
+                "product_key": data["key"],
+                "email": data["email"],
+                "note": "Key unlocked by user"
+            })
+
+            await channel.send(embed=Embed("Key Reset Successfully", "Your key was successfully reset!", colour=0x00FF00))
+            await self.log("Key Reset", data["key"], author)
         else:
-            if message.channel.id not in user_states:
-                embed = Embed("Support Menu", "If you need a key reset and purchased zBot through the website, react with a 🔑. For other key resets or to create a support ticket, react with a 🗣️.\n\nTo cancel this request, react with a ❌")
-                msg = await message.channel.send(embed=embed)
-                
-                await msg.add_reaction("🔑")
-                await msg.add_reaction("🗣️")
-                await msg.add_reaction("❌")
-                
-                user_states.update({message.channel.id: {
-                    "state": "menu",
-                    "message": message
-                }})
-            
-    async def create_ticket(self, message):
-        c = await self.bot.fetch_channel(self.bot.channel)
-        guild = await self.bot.fetch_guild(self.bot.guild)
-                    
-        embed = Embed("Ticket Created", message.content, colour=0x00FF00, timestamp=True)
-        embed.set_footer(f"{guild.name} | Type =cancel to close this ticket", guild.icon.url if guild.icon else discord.Embed.Empty)
-        
-        files = []
-        for file in message.attachments:
-            saved_file = io.BytesIO()
-            await file.save(saved_file)
-            files.append(discord.File(saved_file, file.filename))
+            await channel.send(embed=Embed("Key Reset Unsuccessful", "Key information incorrect!\nRemember that you can only reset a key once a week!", colour=0xFF0000))
 
-        dm_message = await message.channel.send(embed=embed, files=files)
+    async def key_recovery(self, channel, author):
+        last = recovery_cooldowns.get(author.id)
+        if last and datetime.now() - last < RECOVERY_COOLDOWN:
+            minutes = int((RECOVERY_COOLDOWN - (datetime.now() - last)).total_seconds() // 60) + 1
+            return await channel.send(embed=ErrorEmbed("Slow Down", f"You can request another recovery email in {minutes} minute(s)."))
 
-        for file in files:
-            file.reset()
-                
-        embed.title = "Message Received"
-        embed.set_footer(
-            f"{message.author.name}#{message.author.discriminator} | {message.author.id}",
-            message.author.avatar.url if message.author.avatar else discord.Embed.Empty,
+        data = await self.ask_all(channel, author, {
+            "email": (
+                "Type in the email (case-sensitive) that you purchased zBot with",
+                lambda x: re.fullmatch(email_regex, x),
+            ),
+        }, "key recovery")
+        if data is None:
+            return
+
+        recovery_cooldowns[author.id] = datetime.now()
+        email = data["email"]
+        keys = [doc["product_key"] async for doc in self.db.keys.find({"email": email}, {"product_key": 1}) if doc.get("product_key")]
+
+        if keys:
+            body = (
+                "Hello,\n\n"
+                "A recovery of the zBot keys registered to this email was requested through Discord.\n\n"
+                "Your key(s):\n" + "\n".join(f"  {key}" for key in keys) + "\n\n"
+                "If you did not request this, you can ignore this email.\n"
+            )
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    functools.partial(send_email, self.bot.gmail_user, self.bot.gmail_pw, email, "Your zBot key(s)", body),
+                )
+            except (smtplib.SMTPException, OSError) as e:
+                print(f"Failed to send recovery email: {e}")
+                recovery_cooldowns.pop(author.id, None)
+                return await channel.send(embed=ErrorEmbed("Email Failed", "The recovery email could not be sent. Please try again later."))
+
+            await self.db.logs.insert_one({
+                "timestamp": datetime.now(),
+                "email": email,
+                "note": f"Key recovery email sent ({len(keys)} key(s)) requested by {author.id}"
+            })
+            await self.log("Key Recovery", f"Recovery email sent for {len(keys)} key(s)", author)
+
+        # Same response either way so the bot can't be used to check which emails have keys.
+        await channel.send(embed=Embed(
+            "Recovery Requested",
+            "If that email has any zBot keys, a recovery email has been sent to it. Remember to check your spam folder!",
+            colour=0x00FF00,
+        ))
+
+    async def refund_request(self, channel, author):
+        data = await self.ask_all(channel, author, {
+            "email": (
+                "Type in the email (case-sensitive) that you purchased zBot with",
+                lambda x: re.fullmatch(email_regex, x),
+            ),
+            "key": (
+                "Enter the key you want refunded",
+                lambda x: re.fullmatch(key_regex, x, re.IGNORECASE),
+            ),
+            "reason": (
+                "Why are you requesting a refund?",
+                lambda x: 0 < len(x) <= 1000,
+            ),
+        }, "refund request")
+        if data is None:
+            return
+
+        if not await self.db.keys.find_one({"product_key": data["key"], "email": data["email"]}):
+            return await channel.send(embed=ErrorEmbed("Refund Request Unsuccessful", "Key information incorrect!"))
+
+        if await self.db.refunds.find_one({"product_key": data["key"], "status": "pending"}):
+            return await channel.send(embed=ErrorEmbed("Refund Request Unsuccessful", "A refund for this key is already pending."))
+
+        result = await self.db.refunds.insert_one({
+            "user": author.id,
+            "email": data["email"],
+            "product_key": data["key"],
+            "reason": data["reason"],
+            "status": "pending",
+            "created_at": datetime.now(),
+        })
+        refund_id = str(result.inserted_id)
+
+        embed = Embed("Refund Request", data["reason"], colour=0xFFA500, timestamp=True)
+        embed.add_field("Email", data["email"], False)
+        embed.add_field("Key", data["key"], False)
+        embed.add_field("User", f"{author.mention} ({author} | {author.id})", False)
+        user_footer(embed, author)
+
+        view = discord.ui.View(timeout=None)
+        view.add_item(RefundButton("done", refund_id))
+        view.add_item(RefundButton("deny", refund_id))
+
+        try:
+            owner = await self.bot.fetch_user(self.bot.owner_id)
+            await owner.send(embed=embed, view=view)
+        except discord.HTTPException as e:
+            print(f"Could not DM owner about refund {refund_id}: {e}")
+            await self.db.refunds.delete_one({"_id": result.inserted_id})
+            return await channel.send(embed=ErrorEmbed("Refund Request Failed", "Your request could not be submitted. Please try again later."))
+
+        await channel.send(embed=Embed(
+            "Refund Requested",
+            "Your refund request has been submitted. You will receive a DM once it has been reviewed.",
+            colour=0x00FF00,
+        ))
+
+    @Cog.listener()
+    async def on_message(self, message):
+        if message.author.bot or not isinstance(message.channel, discord.DMChannel):
+            return
+
+        if message.channel.id in user_states:
+            return
+
+        embed = Embed(
+            "Support Menu",
+            "🔑 Reset a key (purchased through the website)\n"
+            "📧 Recover your key(s) by email\n"
+            "💸 Request a refund\n\n"
+            "❌ Cancel this request",
         )
+        msg = await message.channel.send(embed=embed)
 
-        for count, attachment in enumerate(
-            [attachment.url for attachment in dm_message.attachments], start=1
-        ):
-            embed.add_field(f"Attachment {count}", attachment, False)
+        user_states[message.channel.id] = {
+            "message": message,
+            "menu_id": msg.id,
+            "busy": False,
+        }
 
-        for file in files:
-            file.reset()
-        
-        
-        e = Embed(title="Open Ticket", colour=0x00FF00, timestamp=True)
-        e.set_footer(
-            f"{message.author.name}#{message.author.discriminator} | {message.author.id}",
-            message.author.avatar.url if message.author.avatar else discord.Embed.Empty,
-        )
-        msg = await c.send(embed=e)
-        
-        channel = await msg.create_thread(name=f"{message.author.name}#{message.author.discriminator} | {message.author.id}")
-        await channel.send(embed=embed, files=files)
-        
-        await self.db.ModMail.find_one_and_update({"user": message.author.id, "open": True}, {"$set": {"thread_id": channel.id, "message_id": msg.id}}, upsert=True)
-         
-setup = lambda bot: bot.add_cog(DMListener(bot))
+        for emoji in MENU_EMOJIS:
+            await msg.add_reaction(emoji)
+
+
+async def setup(bot):
+    bot.add_dynamic_items(RefundButton)
+    await bot.add_cog(DMListener(bot))
