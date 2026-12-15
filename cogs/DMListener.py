@@ -529,7 +529,6 @@ class DMListener(Cog):
     def __init__(self, bot):
         self.bot = bot
         self.db = bot.db
-        self.menu = SupportMenu(self)
 
     async def cog_load(self):
         self.reply_reminders.start()
@@ -723,7 +722,7 @@ class DMListener(Cog):
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=False)
     async def support(self, interaction):
-        await interaction.response.send_message(embed=menu_embed(), view=self.menu, ephemeral=True)
+        await interaction.response.send_message(embed=menu_embed(), view=SupportMenu(self), ephemeral=True)
 
     @Cog.listener()
     async def on_message(self, message):
@@ -737,11 +736,14 @@ class DMListener(Cog):
             return
         menu_cooldowns[message.author.id] = datetime.now()
 
-        await message.channel.send(embed=menu_embed(), view=self.menu)
+        await message.channel.send(embed=menu_embed(), view=SupportMenu(self))
 
 
 async def setup(bot):
     cog = DMListener(bot)
-    bot.add_view(cog.menu)
+    # Handles menu buttons on messages sent before a restart. Never send this
+    # instance itself: sending a view ephemerally gives it a 15 minute timeout,
+    # and once it times out every menu button stops working until a restart.
+    bot.add_view(SupportMenu(cog))
     bot.add_dynamic_items(RefundButton, ConversationButton)
     await bot.add_cog(cog)
