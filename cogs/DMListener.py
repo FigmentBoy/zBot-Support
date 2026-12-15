@@ -650,7 +650,9 @@ class DMListener(Cog):
         if await self.db.keys.find_one_and_update(
             {
                 "$or": [{"product_key": key, "email": email_filter(email), "datetime": {"$lte": datetime.now() - timedelta(weeks=1)}},
-                        {"product_key": key, "email": email_filter(email), "datetime": {"$exists": False}}]
+                        {"product_key": key, "email": email_filter(email), "datetime": {"$exists": False}}],
+                # Unlocking clears the hwid, which would make a refunded key work again.
+                "hwid": {"$ne": REFUNDED_HWID},
             }, {"$set": {"hwid": None, "datetime": datetime.now()}}):
 
             await self.db.logs.insert_one({
@@ -662,6 +664,8 @@ class DMListener(Cog):
 
             await respond(interaction, Embed("Key Unlocked Successfully", "Your key was successfully unlocked!", colour=0x00FF00))
             await self.log("Key Unlock", key, author)
+        elif await self.db.keys.find_one({"product_key": key, "email": email_filter(email), "hwid": REFUNDED_HWID}):
+            await respond(interaction, ErrorEmbed("Key Unlock Unsuccessful", "This key has been refunded, so it can't be unlocked."))
         else:
             await respond(interaction, ErrorEmbed("Key Unlock Unsuccessful", "Key information incorrect!\nRemember that you can only unlock a key once a week!"))
 
