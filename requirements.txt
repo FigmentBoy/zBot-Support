@@ -2,3 +2,4 @@
 discord.py==2.7.1
 motor==3.6.1
 python-dotenv==1.0.1
+stripe==14.4.2

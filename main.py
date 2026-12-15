@@ -2,11 +2,17 @@ import os
 import sys
 
 import discord
+import stripe
 from discord.ext import commands
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
 
 load_dotenv()
+
+# Used to check purchase dates and issue refunds. A restricted key needs
+# PaymentIntents: Read and Refunds: Write.
+stripe.api_key = os.environ["STRIPE_API_KEY"]
+stripe.max_network_retries = 2
 
 # pm2 captures stdout to a file; flush each line so logs appear immediately.
 sys.stdout.reconfigure(line_buffering=True)

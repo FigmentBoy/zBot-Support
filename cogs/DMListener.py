@@ -4,10 +4,11 @@ import re
 import smtplib
 import ssl
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
 import discord
+import stripe
 from bson import ObjectId
 from discord import app_commands
 from discord.ext import tasks
@@ -32,6 +33,36 @@ menu_cooldowns = {}
 # slowly starves the bot's requests to Discord until it is restarted.
 EMAIL_TIMEOUT = 30  # seconds, for connecting to and talking with Gmail
 email_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="email")
+
+# Stripe's library is blocking, so its calls get their own threads for the same reason.
+stripe_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stripe")
+REFUND_WINDOW = timedelta(days=30)
+REFUNDED_HWID = "-1"  # a key's hwid is set to this once it has been refunded
+
+
+async def stripe_call(func, *args, **kwargs):
+    return await asyncio.get_running_loop().run_in_executor(stripe_executor, functools.partial(func, *args, **kwargs))
+
+
+async def check_refundable(key_doc):
+    """Returns (error message for the user or None, PaymentIntent or None)."""
+    if key_doc.get("hwid") == REFUNDED_HWID:
+        return "This key has already been refunded.", None
+
+    payment_id = key_doc.get("stripe_id") or ""
+    if not payment_id.startswith("pi"):
+        return "There is no online payment linked to this key, so it can't be refunded here. Use **Something else** to contact the developer.", None
+
+    try:
+        payment = await stripe_call(stripe.PaymentIntent.retrieve, payment_id)
+    except stripe.error.StripeError as e:
+        print(f"Could not retrieve payment {payment_id}: {e}")
+        return "Your payment could not be checked right now. Please try again later.", None
+
+    purchased = datetime.fromtimestamp(payment.created, timezone.utc)
+    if discord.utils.utcnow() - purchased > REFUND_WINDOW:
+        return f"Refunds are only available within 30 days of purchase. This key was purchased {discord.utils.format_dt(purchased, 'R')}.", None
+    return None, payment
 
 
 def send_email(user, password, to, subject, body):
@@ -210,7 +241,7 @@ def menu_embed():
         "Support Menu",
         "🔑 **Unlock a key** that is linked to another device\n"
         "📧 **Recover keys** by having them emailed to you\n"
-        "💸 **Request a refund**\n"
+        "💸 **Request a refund** within 30 days of purchasing a key\n"
         "💬 **Something else**: send a message to the developer",
     )
 
@@ -219,21 +250,30 @@ def menu_embed():
 
 
 async def resolve_refund(interaction, refund_id, processed, note=None):
+    """Owner's decision on a refund request. Approving refunds the payment through Stripe."""
     client = interaction.client
-    status = "processed" if processed else "not processed"
 
     # Acknowledge within Discord's 3 second window before any slow I/O.
     await interaction.response.defer()
 
+    # Claim the request so a double click can't refund twice.
     doc = await client.db.refunds.find_one_and_update(
         {"_id": ObjectId(refund_id), "status": "pending"},
-        {"$set": {"status": status, "resolved_at": datetime.now(), "note": note}},
+        {"$set": {"status": "refunding" if processed else "not processed", "resolved_at": datetime.now(), "note": note}},
     )
     if not doc:
         return await respond(interaction, content="This refund request was already handled.")
 
+    status = "not processed"
     if processed:
-        user_embed = Embed("Refund Processed", f"Your refund for key `{doc['product_key']}` has been processed. You should receive the funds back to your original payment method within 5 days.", colour=0x00FF00, timestamp=True)
+        if error := await refund_payment(client, doc):
+            # Put the request back so it can be retried or denied.
+            await client.db.refunds.update_one({"_id": doc["_id"]}, {"$set": {"status": "pending"}, "$unset": {"resolved_at": "", "note": ""}})
+            return await respond(interaction, content=f"Refund failed, nothing was changed: {error}")
+        status = "refunded"
+
+    if processed:
+        user_embed = Embed("Refund Processed", f"Your refund for key `{doc['product_key']}` has been processed. You should receive the funds back to your original payment method within 5-10 business days.", colour=0x00FF00, timestamp=True)
     else:
         user_embed = ErrorEmbed("Refund Not Processed", f"Your refund for key `{doc['product_key']}` was not processed.", timestamp=True)
     if note:
@@ -255,7 +295,36 @@ async def resolve_refund(interaction, refund_id, processed, note=None):
     await update_message(interaction, embed=embed, view=None)
 
 
-class RefundDenyModal(discord.ui.Modal, title="Refund not processed"):
+async def refund_payment(client, doc):
+    """Refunds the key's Stripe payment and disables the key. Returns an error message, or None on success."""
+    key_doc = await client.db.keys.find_one({"product_key": doc["product_key"]})
+    if not key_doc:
+        return "the key no longer exists."
+    if key_doc.get("hwid") == REFUNDED_HWID:
+        return "the key has already been refunded."
+    payment_id = key_doc.get("stripe_id") or ""
+    if not payment_id.startswith("pi"):
+        return "no Stripe payment is linked to the key."
+
+    try:
+        # The idempotency key makes Stripe refund at most once per request, even if this is retried.
+        refund = await stripe_call(stripe.Refund.create, payment_intent=payment_id, idempotency_key=f"support-refund-{doc['_id']}")
+    except stripe.error.StripeError as e:
+        print(f"Stripe refund failed for {payment_id}: {e}")
+        return e.user_message or str(e)
+
+    await client.db.refunds.update_one({"_id": doc["_id"]}, {"$set": {"status": "refunded", "stripe_refund_id": refund.id}})
+    await client.db.keys.update_one({"_id": key_doc["_id"]}, {"$set": {"hwid": REFUNDED_HWID}})
+    await client.db.logs.insert_one({
+        "timestamp": datetime.now(),
+        "product_key": doc["product_key"],
+        "email": key_doc.get("email"),
+        "note": "Refund processed",
+    })
+    return None
+
+
+class RefundDenyModal(discord.ui.Modal, title="Deny refund"):
     def __init__(self, refund_id):
         super().__init__()
         self.refund_id = refund_id
@@ -271,7 +340,7 @@ class RefundButton(discord.ui.DynamicItem[discord.ui.Button], template=r"refund:
     def __init__(self, action, refund_id):
         super().__init__(
             discord.ui.Button(
-                label="Processed" if action == "done" else "Not Processed",
+                label="Refund" if action == "done" else "Deny",
                 style=discord.ButtonStyle.success if action == "done" else discord.ButtonStyle.danger,
                 custom_id=f"refund:{action}:{refund_id}",
             )
@@ -641,17 +710,26 @@ class DMListener(Cog):
         author = interaction.user
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        if not await self.db.keys.find_one({"product_key": key, "email": email_filter(email)}):
+        key_doc = await self.db.keys.find_one({"product_key": key, "email": email_filter(email)})
+        if not key_doc:
             return await respond(interaction, ErrorEmbed("Refund Request Unsuccessful", "Key information incorrect!"))
 
-        if await self.db.refunds.find_one({"product_key": key, "status": "pending"}):
+        if await self.db.refunds.find_one({"product_key": key, "status": {"$in": ["pending", "refunding"]}}):
             return await respond(interaction, ErrorEmbed("Refund Request Unsuccessful", "A refund for this key is already pending."))
+
+        # Turn down requests that can't be refunded without bothering the owner.
+        error, payment = await check_refundable(key_doc)
+        if error:
+            return await respond(interaction, ErrorEmbed("Refund Request Unsuccessful", error))
+        purchased = datetime.fromtimestamp(payment.created, timezone.utc)
 
         result = await self.db.refunds.insert_one({
             "user": author.id,
             "email": email,
             "product_key": key,
             "reason": reason,
+            "stripe_id": payment.id,
+            "purchased_at": purchased,
             "status": "pending",
             "created_at": datetime.now(),
         })
@@ -660,6 +738,8 @@ class DMListener(Cog):
         embed = Embed("Refund Request", reason, colour=0xFFA500, timestamp=True)
         embed.add_field("Email", email, False)
         embed.add_field("Key", key, False)
+        embed.add_field("Purchased", discord.utils.format_dt(purchased, "R"), True)
+        embed.add_field("Amount", f"{payment.amount / 100:.2f} {payment.currency.upper()}", True)
         embed.add_field("User", f"{author.mention} ({author} | {author.id})", False)
         user_footer(embed, author)
 
