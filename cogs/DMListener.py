@@ -235,7 +235,7 @@ async def resolve_refund(interaction, refund_id, processed, note=None):
     if processed:
         user_embed = Embed("Refund Processed", f"Your refund for key `{doc['product_key']}` has been processed. You should receive the funds back to your original payment method within 5 days.", colour=0x00FF00, timestamp=True)
     else:
-        user_embed = ErrorEmbed("Refund Not Processed", f"Your refund for key `{doc['product_key']}` was not processed. This is usually because you purchased zBot over 30 days ago.", timestamp=True)
+        user_embed = ErrorEmbed("Refund Not Processed", f"Your refund for key `{doc['product_key']}` was not processed.", timestamp=True)
     if note:
         user_embed.add_field("Note", note, False)
 
