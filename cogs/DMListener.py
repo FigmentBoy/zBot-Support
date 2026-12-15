@@ -88,7 +88,7 @@ def add_input(modal, text, text_input):
 
 
 def email_input(modal):
-    return add_input(modal, "Purchase email (case-sensitive)", discord.ui.TextInput(
+    return add_input(modal, "Purchase email", discord.ui.TextInput(
         placeholder="you@example.com",
         max_length=254,
     ))
@@ -101,6 +101,11 @@ def key_input(modal, label):
         # whitespace would be rejected; the format is checked after stripping.
         max_length=100,
     ))
+
+
+def email_filter(email):
+    """Mongo filter value matching the stored purchase email regardless of case."""
+    return {"$regex": f"^{re.escape(email)}$", "$options": "i"}
 
 
 def validate(email=None, key=None):
@@ -575,8 +580,8 @@ class DMListener(Cog):
 
         if await self.db.keys.find_one_and_update(
             {
-                "$or": [{"product_key": key, "email": email, "datetime": {"$lte": datetime.now() - timedelta(weeks=1)}},
-                        {"product_key": key, "email": email, "datetime": {"$exists": False}}]
+                "$or": [{"product_key": key, "email": email_filter(email), "datetime": {"$lte": datetime.now() - timedelta(weeks=1)}},
+                        {"product_key": key, "email": email_filter(email), "datetime": {"$exists": False}}]
             }, {"$set": {"hwid": None, "datetime": datetime.now()}}):
 
             await self.db.logs.insert_one({
@@ -599,7 +604,7 @@ class DMListener(Cog):
         recovery_cooldowns[author.id] = datetime.now()
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        keys = [doc["product_key"] async for doc in self.db.keys.find({"email": email}, {"product_key": 1}) if doc.get("product_key")]
+        keys = [doc["product_key"] async for doc in self.db.keys.find({"email": email_filter(email)}, {"product_key": 1}) if doc.get("product_key")]
 
         if keys:
             body = (
@@ -636,7 +641,7 @@ class DMListener(Cog):
         author = interaction.user
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        if not await self.db.keys.find_one({"product_key": key, "email": email}):
+        if not await self.db.keys.find_one({"product_key": key, "email": email_filter(email)}):
             return await respond(interaction, ErrorEmbed("Refund Request Unsuccessful", "Key information incorrect!"))
 
         if await self.db.refunds.find_one({"product_key": key, "status": "pending"}):
