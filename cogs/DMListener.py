@@ -677,7 +677,12 @@ class DMListener(Cog):
         recovery_cooldowns[author.id] = datetime.now()
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        keys = [doc["product_key"] async for doc in self.db.keys.find({"email": email_filter(email)}, {"product_key": 1}) if doc.get("product_key")]
+        # Refunded keys are still listed, but marked so the user knows they no longer work.
+        keys = [
+            doc["product_key"] + (" (Refunded/Locked)" if doc.get("hwid") == REFUNDED_HWID else "")
+            async for doc in self.db.keys.find({"email": email_filter(email)}, {"product_key": 1, "hwid": 1})
+            if doc.get("product_key")
+        ]
 
         if keys:
             body = (
