@@ -180,7 +180,7 @@ class SupportMenu(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label="Reset a key", emoji="🔑", style=discord.ButtonStyle.primary, custom_id="menu:reset")
+    @discord.ui.button(label="Unlock a key", emoji="🔑", style=discord.ButtonStyle.primary, custom_id="menu:reset")
     async def reset(self, interaction, button):
         await interaction.response.send_modal(KeyResetModal(self.cog))
 
@@ -203,7 +203,7 @@ class SupportMenu(discord.ui.View):
 def menu_embed():
     return Embed(
         "Support Menu",
-        "🔑 **Reset a key** that was purchased through the website\n"
+        "🔑 **Unlock a key** that is linked to another device\n"
         "📧 **Recover keys** by having them emailed to you\n"
         "💸 **Request a refund**\n"
         "💬 **Something else**: send a message to the developer",
