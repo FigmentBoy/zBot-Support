@@ -679,7 +679,7 @@ class DMListener(Cog):
 
         # Refunded keys are still listed, but marked so the user knows they no longer work.
         keys = [
-            doc["product_key"] + (" (Refunded/Locked)" if doc.get("hwid") == REFUNDED_HWID else "")
+            doc["product_key"] + (" (Refunded/Revoked)" if doc.get("hwid") == REFUNDED_HWID else "")
             async for doc in self.db.keys.find({"email": email_filter(email)}, {"product_key": 1, "hwid": 1})
             if doc.get("product_key")
         ]
