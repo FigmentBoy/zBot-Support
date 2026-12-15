@@ -115,18 +115,18 @@ def validate(email=None, key=None):
 # ---------------------------------------------------------------- user forms
 
 
-class KeyResetModal(discord.ui.Modal, title="Reset a key"):
+class KeyUnlockModal(discord.ui.Modal, title="Unlock a key"):
     def __init__(self, cog):
         super().__init__()
         self.cog = cog
         self.email = email_input(self)
-        self.key = key_input(self, "Key to reset")
+        self.key = key_input(self, "Key to unlock")
 
     async def on_submit(self, interaction):
         email, key = self.email.value.strip(), self.key.value.strip()
         if error := validate(email, key):
             return await respond(interaction, error)
-        await self.cog.key_reset(interaction, email, key)
+        await self.cog.key_unlock(interaction, email, key)
 
 
 class KeyRecoveryModal(discord.ui.Modal, title="Recover your keys"):
@@ -181,8 +181,8 @@ class SupportMenu(discord.ui.View):
         self.cog = cog
 
     @discord.ui.button(label="Unlock a key", emoji="🔑", style=discord.ButtonStyle.primary, custom_id="menu:reset")
-    async def reset(self, interaction, button):
-        await interaction.response.send_modal(KeyResetModal(self.cog))
+    async def unlock(self, interaction, button):
+        await interaction.response.send_modal(KeyUnlockModal(self.cog))
 
     @discord.ui.button(label="Recover keys", emoji="📧", style=discord.ButtonStyle.primary, custom_id="menu:recover")
     async def recover(self, interaction, button):
@@ -569,7 +569,7 @@ class DMListener(Cog):
         owner = await self.bot.fetch_user(self.bot.owner_id)
         await owner.send(embed=embed, view=view)
 
-    async def key_reset(self, interaction, email, key):
+    async def key_unlock(self, interaction, email, key):
         author = interaction.user
         await interaction.response.defer(ephemeral=True, thinking=True)
 
@@ -586,10 +586,10 @@ class DMListener(Cog):
                 "note": "Key unlocked by user"
             })
 
-            await respond(interaction, Embed("Key Reset Successfully", "Your key was successfully reset!", colour=0x00FF00))
-            await self.log("Key Reset", key, author)
+            await respond(interaction, Embed("Key Unlocked Successfully", "Your key was successfully unlocked!", colour=0x00FF00))
+            await self.log("Key Unlock", key, author)
         else:
-            await respond(interaction, ErrorEmbed("Key Reset Unsuccessful", "Key information incorrect!\nRemember that you can only reset a key once a week!"))
+            await respond(interaction, ErrorEmbed("Key Unlock Unsuccessful", "Key information incorrect!\nRemember that you can only unlock a key once a week!"))
 
     async def key_recovery(self, interaction, email):
         author = interaction.user
