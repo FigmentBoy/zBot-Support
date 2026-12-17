@@ -240,7 +240,7 @@ class ContactModal(discord.ui.Modal, title="Something else"):
     async def on_submit(self, interaction):
         message, attachments = self.message.value.strip(), self.files.values
         if not message and not attachments:
-            return await respond(interaction, content="Write a message or attach a file.")
+            return await respond(interaction, content="Write a message and/or attach a file.")
         await self.cog.contact_owner(interaction, message, attachments)
 
 
@@ -607,7 +607,7 @@ class ConversationReplyModal(discord.ui.Modal, title="Reply"):
         content = self.reply.value.strip()
         attachments = self.files.values
         if not content and not attachments:
-            return await respond(interaction, content="Write a reply or attach a file.")
+            return await respond(interaction, content="Write a reply and/or attach a file.")
         if (files := await read_attachments(interaction, attachments)) is None:
             return
 
