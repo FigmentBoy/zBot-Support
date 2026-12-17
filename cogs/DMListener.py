@@ -484,11 +484,8 @@ async def owner_reply(interaction, conv, content):
             embed=conversation_embed("Reply From Support", content, conv_id, interaction.user, 0x00FF00),
             view=conversation_view(conv_id),
         )
-    except discord.HTTPException as e:
-        # Show Discord's actual error: 50007 means the user's DMs are closed to the bot,
-        # anything else is a different problem.
-        print(f"Could not DM user {conv['user']} in conversation {conv_id}: {e.status} {e.code} {e.text}")
-        return await respond(interaction, content=f"Could not DM the user, so the reply was not sent.\nDiscord said: `{e.status} (error code {e.code}): {e.text}`")
+    except discord.HTTPException:
+        return await respond(interaction, content="Could not DM the user, so the reply was not sent.")
 
     await add_message(client, conv, True, content)
     await client.db.conversations.update_one({"_id": conv["_id"]}, {"$set": {"owner_message_id": interaction.message.id}})
