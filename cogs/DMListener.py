@@ -112,6 +112,35 @@ async def update_message(interaction, **kwargs):
         await interaction.response.edit_message(**kwargs)
 
 
+MAX_FILES = 2
+MAX_FILE_SIZE = 10 * 1024 * 1024  # Discord's default upload limit for bots
+
+
+def attachment_input(modal):
+    """Optional file upload field for a modal."""
+    upload = discord.ui.FileUpload(required=False, max_values=MAX_FILES)
+    modal.add_item(discord.ui.Label(
+        text="Attachments (optional)",
+        description=f"Up to {MAX_FILES} images or files, {MAX_FILE_SIZE // (1024 * 1024)} MB each",
+        component=upload,
+    ))
+    return upload
+
+
+async def read_attachments(interaction, attachments):
+    """Download uploaded files as (name, bytes) pairs, since their links expire.
+    Returns None after telling the user, if a file is too big or can't be downloaded."""
+    if too_big := [a.filename for a in attachments if a.size > MAX_FILE_SIZE]:
+        await respond(interaction, content=f"Files can be at most {MAX_FILE_SIZE // (1024 * 1024)} MB: {', '.join(too_big)}")
+        return None
+    try:
+        return [(a.filename, await a.read()) for a in attachments]
+    except discord.HTTPException as e:
+        print(f"Could not download attachments: {e}")
+        await respond(interaction, content="Your files could not be uploaded. Please try again.")
+        return None
+
+
 def add_input(modal, text, text_input):
     """Add a text input to a modal under a label (Discord's current modal layout,
     replacing the deprecated text-input-in-an-action-row layout)."""
@@ -204,10 +233,15 @@ class ContactModal(discord.ui.Modal, title="Something else"):
         self.message = add_input(self, "What do you need help with?", discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
             max_length=2000,
+            required=False,
         ))
+        self.files = attachment_input(self)
 
     async def on_submit(self, interaction):
-        await self.cog.contact_owner(interaction, self.message.value.strip())
+        message, attachments = self.message.value.strip(), self.files.values
+        if not message and not attachments:
+            return await respond(interaction, content="Write a message or attach a file.")
+        await self.cog.contact_owner(interaction, message, attachments)
 
 
 class SupportMenu(discord.ui.View):
@@ -372,8 +406,6 @@ class RefundButton(discord.ui.DynamicItem[discord.ui.Button], template=r"refund:
 # History is kept in db.conversations.
 
 TRANSCRIPT_LIMIT = 3900  # embed descriptions max out at 4096 characters
-MAX_REPLY_FILES = 2
-MAX_FILE_SIZE = 10 * 1024 * 1024  # Discord's default upload limit for bots
 
 
 def conversation_view(conv_id):
@@ -515,22 +547,23 @@ async def owner_reply(interaction, conv, content, files):
     await update_message(interaction, embed=transcript_embed(conv, user), view=conversation_view(conv_id))
 
 
+async def send_user_files(client, user, conv_id, files):
+    """Send a user's files to the owner in their own message, which is never deleted,
+    so the transcript (reposted on every message) can link to them. Raises discord.HTTPException."""
+    if not files:
+        return []
+    channel = await owner_dm(client)
+    message = await channel.send(f"📎 From {user.mention} in conversation {conv_id}", files=to_discord_files(files))
+    return [{"name": name, "url": message.jump_url} for name, _ in files]
+
+
 async def user_reply(interaction, conv, content, files):
     client = interaction.client
-    stored = []
-    if files:
-        # Files go to the owner in their own message, which is never deleted, so the
-        # transcript (reposted on every message) can link to them.
-        try:
-            channel = await owner_dm(client)
-            message = await channel.send(
-                f"📎 From {interaction.user.mention} in conversation {conv['_id']}",
-                files=to_discord_files(files),
-            )
-        except discord.HTTPException as e:
-            print(f"Could not send files for conversation {conv['_id']}: {e}")
-            return await respond(interaction, content="Your files could not be sent, so your reply was not sent. Please try again.")
-        stored = [{"name": name, "url": message.jump_url} for name, _ in files]
+    try:
+        stored = await send_user_files(client, interaction.user, conv["_id"], files)
+    except discord.HTTPException as e:
+        print(f"Could not send files for conversation {conv['_id']}: {e}")
+        return await respond(interaction, content="Your files could not be sent, so your reply was not sent. Please try again.")
 
     await add_message(client, conv, False, content, stored)
     summary = content
@@ -551,12 +584,7 @@ class ConversationReplyModal(discord.ui.Modal, title="Reply"):
         self.reply = add_input(self, "Your reply", discord.ui.TextInput(
             style=discord.TextStyle.paragraph, max_length=2000, required=False,
         ))
-        self.files = discord.ui.FileUpload(required=False, max_values=MAX_REPLY_FILES)
-        self.add_item(discord.ui.Label(
-            text="Attachments (optional)",
-            description=f"Up to {MAX_REPLY_FILES} images or files, {MAX_FILE_SIZE // (1024 * 1024)} MB each",
-            component=self.files,
-        ))
+        self.files = attachment_input(self)
 
     async def on_submit(self, interaction):
         # Acknowledge first: the work below (DB, fetching users, DMs) can take longer than 3 seconds.
@@ -580,15 +608,8 @@ class ConversationReplyModal(discord.ui.Modal, title="Reply"):
         attachments = self.files.values
         if not content and not attachments:
             return await respond(interaction, content="Write a reply or attach a file.")
-        if too_big := [a.filename for a in attachments if a.size > MAX_FILE_SIZE]:
-            return await respond(interaction, content=f"Files can be at most {MAX_FILE_SIZE // (1024 * 1024)} MB: {', '.join(too_big)}")
-
-        # Download now: the uploaded files' links expire, so they are re-uploaded.
-        try:
-            files = [(a.filename, await a.read()) for a in attachments]
-        except discord.HTTPException as e:
-            print(f"Could not download attachments for conversation {self.conv_id}: {e}")
-            return await respond(interaction, content="Your files could not be uploaded. Please try again.")
+        if (files := await read_attachments(interaction, attachments)) is None:
+            return
 
         if self.from_owner:
             await owner_reply(interaction, conv, content, files)
@@ -830,13 +851,20 @@ class DMListener(Cog):
             colour=0x00FF00,
         ))
 
-    async def contact_owner(self, interaction, message):
+    async def contact_owner(self, interaction, message, attachments):
         author = interaction.user
         await interaction.response.defer(ephemeral=True, thinking=True)
+        if (files := await read_attachments(interaction, attachments)) is None:
+            return
 
         # An open conversation already exists: add the message to it.
         if conv := await self.db.conversations.find_one({"user": author.id, "status": "open"}):
-            await add_message(self.bot, conv, False, message)
+            try:
+                stored = await send_user_files(self.bot, author, conv["_id"], files)
+            except discord.HTTPException as e:
+                print(f"Could not send files for conversation {conv['_id']}: {e}")
+                return await respond(interaction, ErrorEmbed("Message Failed", "Your files could not be sent, so your message was not sent. Please try again later."))
+            await add_message(self.bot, conv, False, message, stored)
             try:
                 await refresh_owner_message(self.bot, conv, repost=True)
             except discord.HTTPException as e:
@@ -851,13 +879,25 @@ class DMListener(Cog):
         if minutes := cooldown_left(contact_cooldowns, author.id, CONTACT_COOLDOWN):
             return await respond(interaction, ErrorEmbed("Slow Down", f"You can start another conversation in {minutes} minute(s)."))
 
+        # Pick the id up front so the files message can name the conversation before it's saved.
+        conv_id = ObjectId()
+        try:
+            stored = await send_user_files(self.bot, author, conv_id, files)
+        except discord.HTTPException as e:
+            print(f"Could not send files for a new conversation: {e}")
+            return await respond(interaction, ErrorEmbed("Message Failed", "Your files could not be sent, so your message was not sent. Please try again later."))
+
+        first = {"from": "user", "content": message, "at": datetime.now()}
+        if stored:
+            first["files"] = stored
         conv = {
+            "_id": conv_id,
             "user": author.id,
             "status": "open",
             "created_at": datetime.now(),
-            "messages": [{"from": "user", "content": message, "at": datetime.now()}],
+            "messages": [first],
         }
-        await self.db.conversations.insert_one(conv)  # sets conv["_id"]
+        await self.db.conversations.insert_one(conv)
 
         try:
             await refresh_owner_message(self.bot, conv, repost=True)
