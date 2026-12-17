@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import io
 import re
 import smtplib
 import ssl
@@ -371,6 +372,8 @@ class RefundButton(discord.ui.DynamicItem[discord.ui.Button], template=r"refund:
 # History is kept in db.conversations.
 
 TRANSCRIPT_LIMIT = 3900  # embed descriptions max out at 4096 characters
+MAX_REPLY_FILES = 2
+MAX_FILE_SIZE = 10 * 1024 * 1024  # Discord's default upload limit for bots
 
 
 def conversation_view(conv_id):
@@ -381,7 +384,7 @@ def conversation_view(conv_id):
 
 
 def conversation_embed(title, content, conv_id, sender, colour):
-    embed = Embed(title, content, colour=colour, timestamp=True)
+    embed = Embed(title, content or None, colour=colour, timestamp=True)
     embed.set_footer(f"{sender} | Conversation {conv_id}", sender.display_avatar.url)
     return embed
 
@@ -397,12 +400,24 @@ def needs_reminder(conv, now):
     return not reminded or reminded < last["at"] or now - reminded >= REPLY_REMINDER
 
 
+def file_link(file):
+    return f"[{file['name']}]({file['url']})" if file.get("url") else file["name"]
+
+
+def to_discord_files(files):
+    """Fresh discord.File objects (each can only be sent once) from (name, bytes) pairs."""
+    return [discord.File(io.BytesIO(data), filename=name) for name, data in files]
+
+
 def transcript_embed(conv, user, reminder=False):
     """The owner's single message for a conversation: full transcript plus status."""
     entries = []
     for message in conv["messages"]:
         who = user.name if message["from"] == "user" else "You"
-        entries.append(f"**{who}** · {discord.utils.format_dt(message['at'], 'f')}\n{message['content']}")
+        text = message["content"]
+        if message.get("files"):
+            text = (text + "\n" if text else "") + "📎 " + ", ".join(file_link(f) for f in message["files"])
+        entries.append(f"**{who}** · {discord.utils.format_dt(message['at'], 'f')}\n{text}")
 
     # Keep the newest messages that fit.
     body = ""
@@ -429,8 +444,10 @@ def transcript_embed(conv, user, reminder=False):
     return embed
 
 
-async def add_message(client, conv, from_owner, content):
+async def add_message(client, conv, from_owner, content, files=None):
     entry = {"from": "owner" if from_owner else "user", "content": content, "at": datetime.now()}
+    if files:
+        entry["files"] = files  # [{"name": ..., "url": jump link or None}]
     await client.db.conversations.update_one({"_id": conv["_id"]}, {"$push": {"messages": entry}})
     conv["messages"].append(entry)
 
@@ -441,14 +458,18 @@ async def close_conversation(client, conv, from_owner):
     conv.update(closed)
 
 
+async def owner_dm(client):
+    owner = await client.fetch_user(client.owner_id)
+    return owner.dm_channel or await owner.create_dm()
+
+
 async def refresh_owner_message(client, conv, repost, reminder=False):
     """Edit the owner's message for this conversation in place, or repost it at the bottom."""
     user = await client.fetch_user(conv["user"])
     embed = transcript_embed(conv, user, reminder)
     view = conversation_view(str(conv["_id"])) if conv["status"] == "open" else None
 
-    owner = await client.fetch_user(client.owner_id)
-    channel = owner.dm_channel or await owner.create_dm()
+    channel = await owner_dm(client)
 
     old_id = conv.get("owner_message_id")
     if old_id:
@@ -475,7 +496,7 @@ async def mark_message(interaction, name, value, colour=None):
     await update_message(interaction, embed=embed, view=None)
 
 
-async def owner_reply(interaction, conv, content):
+async def owner_reply(interaction, conv, content, files):
     client = interaction.client
     conv_id = str(conv["_id"])
     try:
@@ -483,18 +504,39 @@ async def owner_reply(interaction, conv, content):
         await user.send(
             embed=conversation_embed("Reply From Support", content, conv_id, interaction.user, 0x00FF00),
             view=conversation_view(conv_id),
+            files=to_discord_files(files),
         )
     except discord.HTTPException:
         return await respond(interaction, content="Could not DM the user, so the reply was not sent.")
 
-    await add_message(client, conv, True, content)
+    # The files are in the user's DMs, which the owner can't open, so only their names are kept.
+    await add_message(client, conv, True, content, [{"name": name, "url": None} for name, _ in files])
     await client.db.conversations.update_one({"_id": conv["_id"]}, {"$set": {"owner_message_id": interaction.message.id}})
     await update_message(interaction, embed=transcript_embed(conv, user), view=conversation_view(conv_id))
 
 
-async def user_reply(interaction, conv, content):
-    await add_message(interaction.client, conv, False, content)
-    await mark_message(interaction, "Your reply", content)
+async def user_reply(interaction, conv, content, files):
+    client = interaction.client
+    stored = []
+    if files:
+        # Files go to the owner in their own message, which is never deleted, so the
+        # transcript (reposted on every message) can link to them.
+        try:
+            channel = await owner_dm(client)
+            message = await channel.send(
+                f"📎 From {interaction.user.mention} in conversation {conv['_id']}",
+                files=to_discord_files(files),
+            )
+        except discord.HTTPException as e:
+            print(f"Could not send files for conversation {conv['_id']}: {e}")
+            return await respond(interaction, content="Your files could not be sent, so your reply was not sent. Please try again.")
+        stored = [{"name": name, "url": message.jump_url} for name, _ in files]
+
+    await add_message(client, conv, False, content, stored)
+    summary = content
+    if files:
+        summary = (summary + "\n" if summary else "") + "📎 " + ", ".join(name for name, _ in files)
+    await mark_message(interaction, "Your reply", summary)
     try:
         await refresh_owner_message(interaction.client, conv, repost=True)
     except discord.HTTPException as e:
@@ -507,7 +549,13 @@ class ConversationReplyModal(discord.ui.Modal, title="Reply"):
         self.conv_id = conv_id
         self.from_owner = from_owner
         self.reply = add_input(self, "Your reply", discord.ui.TextInput(
-            style=discord.TextStyle.paragraph, max_length=2000,
+            style=discord.TextStyle.paragraph, max_length=2000, required=False,
+        ))
+        self.files = discord.ui.FileUpload(required=False, max_values=MAX_REPLY_FILES)
+        self.add_item(discord.ui.Label(
+            text="Attachments (optional)",
+            description=f"Up to {MAX_REPLY_FILES} images or files, {MAX_FILE_SIZE // (1024 * 1024)} MB each",
+            component=self.files,
         ))
 
     async def on_submit(self, interaction):
@@ -529,10 +577,23 @@ class ConversationReplyModal(discord.ui.Modal, title="Reply"):
             return await respond(interaction, content="This conversation has been closed.")
 
         content = self.reply.value.strip()
+        attachments = self.files.values
+        if not content and not attachments:
+            return await respond(interaction, content="Write a reply or attach a file.")
+        if too_big := [a.filename for a in attachments if a.size > MAX_FILE_SIZE]:
+            return await respond(interaction, content=f"Files can be at most {MAX_FILE_SIZE // (1024 * 1024)} MB: {', '.join(too_big)}")
+
+        # Download now: the uploaded files' links expire, so they are re-uploaded.
+        try:
+            files = [(a.filename, await a.read()) for a in attachments]
+        except discord.HTTPException as e:
+            print(f"Could not download attachments for conversation {self.conv_id}: {e}")
+            return await respond(interaction, content="Your files could not be uploaded. Please try again.")
+
         if self.from_owner:
-            await owner_reply(interaction, conv, content)
+            await owner_reply(interaction, conv, content, files)
         else:
-            await user_reply(interaction, conv, content)
+            await user_reply(interaction, conv, content, files)
 
 
 class ConversationButton(discord.ui.DynamicItem[discord.ui.Button], template=r"conv:(?P<action>reply|close):(?P<id>[0-9a-f]{24})"):
